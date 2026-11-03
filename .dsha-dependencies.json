@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "state": "no-dependencies",
+  "plugin": "dsh-delete-turn",
+  "version": "9999.9.9",
+  "archiveSha256": "",
+  "manifestSha256": "e2be2b8a91b312df9bff2da4ec3511c00aa5730e8f90a710fc5eadf01fb85649",
+  "treeSha256": "28abf49f9c4dc953ffb241acb6c050860390a8fc9064bc6f725e6356cfb86db1",
+  "resolved": [],
+  "lockSha256": "",
+  "manager": "pnpm",
+  "managerVersion": "not-executed",
+  "integrity": "actual file tree SHA-256 and native pnpm lockfile",
+  "runtimeDsh": "0.2.0-rc.2",
+  "authorClaims": {}
+}
