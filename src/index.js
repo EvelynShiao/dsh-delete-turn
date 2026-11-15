@@ -280,7 +280,7 @@ async function locateSessionFile(persistence, sessionId) {
   try {
     if (persistence && typeof persistence.list === 'function' && typeof persistence.locate === 'function') {
       const entries = await persistence.list()
-      const wanted = idVariants(sessionId)
+      const wanted = new Set(idVariants(sessionId))
       const meta = (entries || []).find((e) => wanted.has(e?.id) || wanted.has(e?.header?.id))
       const loc = meta && persistence.locate(meta)
       if (loc && loc.path && existsSync(loc.path)) return loc.path
@@ -290,7 +290,7 @@ async function locateSessionFile(persistence, sessionId) {
   const root = join(home, 'sessions')
   let workspaces = []
   try { workspaces = readdirSync(root) } catch { return undefined }
-  const wanted = idVariants(sessionId)
+  const wanted = new Set(idVariants(sessionId))
   for (const ws of workspaces) {
     let ids = []
     try { ids = readdirSync(join(root, ws)) } catch { continue }
