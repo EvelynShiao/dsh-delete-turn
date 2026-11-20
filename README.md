@@ -6,6 +6,22 @@
 
 ---
 
+## ⚠️ Fork 重打说明（2026-11-20，基座 0.2.8，Evelyn 维护线）
+
+本仓库是上游 [DDDMUC/dsh-delete-turn](https://github.com/DDDMUC/dsh-delete-turn) 0.2.8 的 **fork 重打版**，在上游全部能力（整轮删除 mode:'turn' / 多选删除 / 排队消息撤回 / 生成中先停后删 stop-first / 外来内容强确认 / 载体标注可还原 / 诚实报错 / 快行兜底 / 披露行隐藏 / 图标缩放 / 设置卡）之上，加回上游完全没有的 **fork 真删除子系统**：
+
+- **磁盘级 purge**：删除落地后把被删事件正文从活体 log 与磁盘 `session.v4.jsonl.zstd` **物理擦除**（zstd 按帧边界切分重写、写前行数校验、临时文件+rename 原子提交、projcache 清理），正文一个字节都读不到——上游 0.2.8 仍是墓碑遮蔽，磁盘原文全留；
+- **擦除的宿主校验兼容**：tool-call 宣告块 / developer 结构块保留、tool/result 空内容补 `[内容已清除]` 占位、stream chunk 文本擦除、残余行（assistant/attempt、llm/retry*）黑名单擦除——全部由真实事故驱动（session-f3bc4fd2 / 4ce9464e / beae66b3），白名单式擦除会炸整个会话；
+- **残余行台账**：窗口内非 surface 事件计入隐藏台账（`hiddenEntriesOfFold` extras 重建），重载后仍然隐藏；
+- **删除后当场刷新**：客户端调官方 `Session.resync()`，被删行立即消失；
+- **mobile gzip 修复**：`sendJson` 不写死 content-length（改 `cache-control: no-transform`），防宿主 gzip 中间层二次改头抛 ERR_HTTP_HEADERS_SENT——上游 0.2.8 仍带此坑；
+- **载体语义变更**：上游按适配器探测写空载体或零宽空格（本 fork 沿用）；fork 旧版的 `[deleted]` 可读文本标记废弃（上游实测会被模型引用回来）。
+
+版本号统一 `9999.9.9`（fork 线约定）。与 dsh-session-kit（excise 引擎）/ dsh-easyrewrite（撤回）构成三插件真删除生态，台账格式互通。
+
+
+---
+
 ## 中文
 
 <div align="center">

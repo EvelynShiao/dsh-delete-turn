@@ -35,27 +35,108 @@ window.__ModuleLoader__.load({
     // Minimum gap between automatic snapshot refreshes while a transcript grows.
     const REFRESH_INTERVAL_MS = 3000
 
+    // --- preferences ----------------------------------------------------------
+    //
+    // One client-side preference: whether a deletion opens the confirmation
+    // dialog first. It lives in localStorage - the same store the official
+    // client plugins keep their view options in - so it survives reloads with no
+    // host round-trip, and a subscription keeps the settings page and the delete
+    // paths on one value.
+
+    const PREFS_KEY = 'dsh-delete-turn:prefs'
+    const DEFAULT_ASK = true
+
+    function readStoredAsk() {
+      try {
+        if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_ASK
+        const raw = window.localStorage.getItem(PREFS_KEY)
+        if (raw === null) return DEFAULT_ASK
+        const parsed = JSON.parse(raw)
+        return parsed && typeof parsed.ask === 'boolean' ? parsed.ask : DEFAULT_ASK
+      } catch {
+        // A missing or malformed entry falls back to the shipped default rather
+        // than breaking the host: the dialog path is the safe behaviour.
+        return DEFAULT_ASK
+      }
+    }
+
+    let askBeforeDelete = readStoredAsk()
+    const prefListeners = new Set()
+
+    function getPrefs() {
+      return { ask: askBeforeDelete }
+    }
+
+    function setAskBeforeDelete(value) {
+      const ask = value === true
+      if (askBeforeDelete === ask) return
+      askBeforeDelete = ask
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ask }))
+        }
+      } catch {
+        // Storage that refuses writes (private mode) must not break the toggle.
+      }
+      for (const listener of prefListeners) {
+        try {
+          listener()
+        } catch (error) {
+          console.error('[dsh-delete-turn] preference subscriber threw:', error)
+        }
+      }
+    }
+
+    function subscribePrefs(listener) {
+      prefListeners.add(listener)
+      return () => {
+        prefListeners.delete(listener)
+      }
+    }
+
     // --- copy -----------------------------------------------------------------
 
     const zh = {
       'action.tooltip.message': '删除这条消息',
+      'action.tooltip.turn': '删除这一轮',
       'action.tooltip.step': '删除这一步',
       'action.tooltip.reply': '删除这条回复',
       'dialog.title.message': '删除这条消息？',
+      'dialog.title.turn': '删除这一轮？',
       'dialog.title.step': '删除这一步？',
       'dialog.title.reply': '删除这条回复？',
-      'dialog.desc.message': '这条消息将从模型上下文中移除，并从当前转录中隐藏。原始会话日志保持不变。',
-      'dialog.desc.step': '这一步的回复与它请求的工具结果将一并从模型上下文中移除，同一回合的其它步骤保留。',
-      'dialog.desc.reply': '这条回复连同它的思考、工具调用与注入上下文将从模型上下文中移除，你的提问会保留。',
-      'dialog.note': '删除只影响模型后续看到的内容，不会改写历史日志。',
+      'dialog.desc.message': '这条消息将从模型上下文中移除并隐藏，正文随后从会话日志中物理擦除（真删除，字节不留）。',
+      'dialog.desc.turn': '这一轮（含你的提问、注入上下文、全部回复与工具结果）将从模型上下文中移除；它之后的轮次原样保留，在对话视图里直接接上来。正文随后物理擦除。',
+      'dialog.desc.step': '这一步的回复与它请求的工具结果将一并从模型上下文中移除，同一回合的其它步骤保留。正文随后物理擦除。',
+      'dialog.desc.reply': '这条回复连同它的思考、工具调用与注入上下文将从模型上下文中移除，你的提问会保留。正文随后物理擦除。',
+      'dialog.note': '真删除：正文从会话日志中物理擦除，一个字节都不留。',
+      'dialog.busyWarning': '当前回复正在生成；删除会先停止它，再继续。',
+      'dialog.extraWarning': '这段范围里还夹着别的内容；确认后会一并移除。',
+      'dialog.confirmExtra': '一并删除',
       'dialog.cancel': '取消',
       'dialog.confirm': '删除',
       'dialog.pending': '删除中…',
       'dialog.retry': '重试',
+      'dialog.title.batch': '删除选中的内容？',
+      'dialog.desc.batch': '选中的消息、步骤与回复将从模型上下文中一并移除；没有被选中的内容保持原样。',
+      'action.tooltip.select': '多选删除',
+      'action.tooltip.selected': '已选中，再点一次取消',
+      'select.count': '已选',
+      'select.unit': '项',
+      'select.delete': '删除选中',
+      'select.cancel': '取消',
+      'config.ask': '删除时询问',
+      'config.hint.ask': '每次删除前都会弹出确认框。',
+      'config.hint.auto': '删除会直接执行，不再询问。',
+      'config.summary.ask': '删除前询问',
+      'config.summary.auto': '直接删除',
       'error.invalid': '请求无效，请刷新后重试。',
       'error.session-not-active': '这个会话当前未激活，请先打开该会话再删除。',
       'error.session-not-found': '找不到该会话的日志。',
-      'error.busy': '该会话正在进行中，请等回复结束后再删除。',
+      'error.busy': '该会话正在进行中，且当前无法自动停止（可能正在压缩），请稍后重试。',
+      'error.stop-failed': '删除前没能停住正在生成的那一轮（原因见详情），内容没有被删。',
+      'error.internal': '删除失败：插件内部出错，可能与当前内核不兼容；内容没有被删。',
+      'error.stop-timeout': '已请求停止当前生成，但该回合没有及时停下；请稍后再试。',
       'error.already-deleted': '这条内容已经从上下文中删除了。',
       'error.not-deletable': '这个位置不支持删除。',
       'error.range-not-clean': '目标区间包含其它内容，已取消删除。',
@@ -67,23 +148,45 @@ window.__ModuleLoader__.load({
 
     const en = {
       'action.tooltip.message': 'Delete this message',
+      'action.tooltip.turn': 'Delete this turn',
       'action.tooltip.step': 'Delete this step',
       'action.tooltip.reply': 'Delete this reply',
       'dialog.title.message': 'Delete this message?',
+      'dialog.title.turn': 'Delete this turn?',
       'dialog.title.step': 'Delete this step?',
       'dialog.title.reply': 'Delete this reply?',
-      'dialog.desc.message': 'This message leaves the model context and is hidden from the current transcript. The original session log stays untouched.',
-      'dialog.desc.step': 'This step and the tool results it requested leave the model context together; other steps in the same turn stay.',
-      'dialog.desc.reply': 'This reply leaves the model context together with its reasoning, tool calls and injected context; your prompt stays.',
-      'dialog.note': 'Deletion only changes what the model sees next; the append-only log is never rewritten.',
+      'dialog.desc.message': 'This message leaves the model context and is hidden from the transcript; its payload is then physically erased from the session log (true delete, no bytes kept).',
+      'dialog.desc.turn': 'This turn (your prompt, injected context, every reply step and tool result) leaves the model context. Later turns stay exactly where they are and simply move up in the transcript. Payloads are physically erased afterwards.',
+      'dialog.desc.step': 'This step and the tool results it requested leave the model context together; other steps in the same turn stay. Payloads are physically erased afterwards.',
+      'dialog.desc.reply': 'This reply leaves the model context together with its reasoning, tool calls and injected context; your prompt stays. Payloads are physically erased afterwards.',
+      'dialog.note': 'True delete: payloads are physically erased from the session log - not a single byte is kept.',
+      'dialog.busyWarning': 'A reply is still generating; deleting will stop it first.',
+      'dialog.extraWarning': 'This range also covers other content; confirming removes it as well.',
+      'dialog.confirmExtra': 'Delete all of it',
       'dialog.cancel': 'Cancel',
       'dialog.confirm': 'Delete',
       'dialog.pending': 'Deleting...',
       'dialog.retry': 'Retry',
+      'dialog.title.batch': 'Delete the selected items?',
+      'dialog.desc.batch': 'The selected messages, steps and replies leave the model context together; everything not selected stays exactly as it is.',
+      'action.tooltip.select': 'Select for multi-delete',
+      'action.tooltip.selected': 'Selected - click again to unselect',
+      'select.count': 'Selected',
+      'select.unit': '',
+      'select.delete': 'Delete selected',
+      'select.cancel': 'Cancel',
+      'config.ask': 'Ask before deleting',
+      'config.hint.ask': 'Show a confirmation dialog before every deletion.',
+      'config.hint.auto': 'Delete right away without asking.',
+      'config.summary.ask': 'Ask before deleting',
+      'config.summary.auto': 'Delete without asking',
       'error.invalid': 'Invalid request; refresh and try again.',
       'error.session-not-active': 'This session is not open in DSH; open it first.',
       'error.session-not-found': 'No session log was found for this id.',
-      'error.busy': 'This session is still working; wait for the reply to finish.',
+      'error.busy': 'This session is working and cannot be stopped right now (a compaction may be running); try again in a moment.',
+      'error.stop-failed': 'The generating turn could not be stopped, so nothing was deleted.',
+      'error.internal': 'Delete failed: internal error (possibly a kernel API change). Nothing was deleted.',
+      'error.stop-timeout': 'The running turn did not stop in time; try again in a moment.',
       'error.already-deleted': 'This content is already removed from the context.',
       'error.not-deletable': 'This position cannot be deleted.',
       'error.range-not-clean': 'The target window contains unrelated content; the delete was cancelled.',
@@ -96,24 +199,66 @@ window.__ModuleLoader__.load({
     // --- style ----------------------------------------------------------------
 
     const CSS = [
-      '.dshdt-action{width:28px;height:28px;padding:6px;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
+      '.dshdt-action{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
       '.dshdt-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-state-error-primary,#d54941)}',
       '.dshdt-action:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
       '.dshdt-action:disabled{cursor:default;opacity:.4}',
-      '.dshdt-action svg{width:15px;height:15px}',
+      '.dshdt-action svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
       '.dshdt-action-host{display:inline-flex;align-items:center;justify-content:center}',
       '.dshdt-row{position:relative}',
       '.dshdt-floating{position:absolute;top:2px;right:6px;z-index:2;opacity:0;transition:opacity .12s}',
       '.dshdt-row:hover .dshdt-floating,.dshdt-floating:focus-within{opacity:1}',
+      // While rows are being picked, every toggle has to be reachable without a hover pass over each row.
+      // In the mode the hover host would only sit as an empty box over the
+      // badge, so it steps out entirely instead of fading in.
+      '.dshdt-select-on .dshdt-floating{display:none}',
       '[data-variant="think"]{position:relative}',
       '.dshdt-think-action{position:absolute;top:0;right:4px;opacity:0;transition:opacity .12s}',
       '[data-variant="think"]:hover .dshdt-think-action,.dshdt-think-action:focus-within{opacity:1}',
       '.dshdt-collapsing{overflow:hidden;transition:height .2s ease,opacity .14s ease,margin .2s ease,padding .2s ease}',
       '[data-dshdt-hidden="1"]{display:none!important}',
+      // The second row action: delete the whole turn (prompt included). It is
+      // its own class so the trash action's selector, its counts and the
+      // interop contract stay exactly as they were; the row attribute turns it
+      // on only where the host can plan the operation.
+      '.dshdt-turn{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:none;align-items:center;justify-content:center;border:none;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
+      '[data-dshdt-turn="1"] .dshdt-turn{display:inline-flex}',
+      '.dshdt-turn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
+      '.dshdt-turn:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
+      '.dshdt-turn:disabled{cursor:default;opacity:.4}',
+      '.dshdt-turn svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
       '[data-dshdt-no-target="1"] .dshdt-action{display:none!important}',
+      // In multi-select the toggle is a badge pinned to the row itself: the
+      // action strip of a message row only exists while the pointer is on it,
+      // so a toggle parked inside that strip is invisible exactly when the
+      // mode needs it.
+      '.dshdt-check{width:22px;height:22px;padding:0;display:none;align-items:center;justify-content:center;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.35));border-radius:999px;background:var(--dsw-alias-bg-elevated,#fff);color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.14);transition:background-color .12s,color .12s}',
+      '.dshdt-select-on{position:relative;opacity:1!important}',
+      '.dshdt-select-on>.dshdt-check{display:inline-flex;position:absolute;top:6px;right:6px;z-index:5}',
+      '.dshdt-check:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
+      '.dshdt-check:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
+      '.dshdt-check svg{width:13px;height:13px}',
+      '.dshdt-checked .dshdt-check{color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
+      '.dshdt-checked{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:-2px;border-radius:14px}',
+      '.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-action,.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-turn{display:none!important}',
+      '.dshdt-action-host[data-dshdt-badge-only="1"]{pointer-events:none}',
+      '.dshdt-action-host[data-dshdt-badge-only="1"]>.dshdt-check{pointer-events:auto}',
+      '.dshdt-select-on .dshdt-action,.dshdt-select-on .dshdt-turn{display:none!important}',
+      // The header entry sits among the Session utilities: the same 32px pill
+      // the official utilities use, icon-only to stay compact.
+      '.dshdt-header-select{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:32px;height:32px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.24));border-radius:18px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family,inherit);font-size:13px;line-height:20px;cursor:pointer;transition:background-color .12s,color .12s,border-color .12s}',
+      '.dshdt-header-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}',
+      '.dshdt-header-select:disabled{color:var(--dsw-alias-label-dimmed,#9aa0aa);cursor:wait}',
+      '.dshdt-header-select svg{flex:none}',
+      '.dshdt-header-select-on{color:var(--dsw-alias-button-primary-fill,#4d6bfe);border-color:var(--dsw-alias-button-primary-fill,#4d6bfe);background:var(--dsw-alias-button-primary-ghost-fill,rgba(77,107,254,.08))}',
+      '.dshdt-selectbar{position:fixed;right:24px;bottom:150px;z-index:60;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:999px;background:var(--dsw-alias-bg-elevated,#fff);color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-secondary,rgba(127,127,127,.2));box-shadow:0 4px 14px rgba(0,0,0,.12);font-size:12px}',
+      '.dshdt-selectbar-count{color:var(--dsw-alias-label-secondary,#5c6270);font-size:12px;white-space:nowrap}',
       '.dshdt-dialog-text{margin:0;color:var(--dsw-alias-label-primary,inherit);font-size:14px;line-height:22px}',
       '.dshdt-dialog-note{margin:10px 0 0;color:var(--dsw-alias-label-tertiary,#8a8f98);font-size:13px;line-height:20px}',
+      '.dshdt-dialog-warn{margin:10px 0 0;color:var(--dsw-alias-state-warn-primary,#a15c00);font-size:13px;line-height:20px}',
       '.dshdt-dialog-error{margin:10px 0 0;color:var(--dsw-alias-state-error-primary,#d54941);font-size:13px;line-height:20px}',
+      '.dshdt-config{display:flex;flex-direction:column;gap:8px}',
+      '.dshdt-config-hint{margin:0;color:var(--dsw-alias-label-tertiary,#8a8f98);font-size:13px;line-height:20px}',
       '.dshdt-danger{background:var(--dsw-alias-state-error-primary,#d54941)!important;color:var(--dsw-alias-label-primary-foreground,#fff)!important}',
       '@media (prefers-reduced-motion:reduce){.dshdt-collapsing{transition:none}.dshdt-floating{transition:none}}',
     ].join('')
@@ -145,6 +290,33 @@ window.__ModuleLoader__.load({
       ).join('') +
       '</svg>'
 
+    // Collapse glyph: a centre rail with one arrow above and one below, both
+    // pointing at it - "the neighbours move up into this one's place".
+    const TURN_ICON_PATHS = [
+      'M3.2 8h9.6',
+      'M8 2.4v4',
+      'M6.3 4.7L8 6.4l1.7-1.7',
+      'M8 13.6v-4',
+      'M6.3 11.3L8 9.6l1.7 1.7',
+    ]
+    const TURN_ICON_MARKUP =
+      '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      TURN_ICON_PATHS.map(
+        (d) =>
+          '<path d="' + d + '" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
+      ).join('') +
+      '</svg>'
+
+    // Multi-select glyph: a checkbox square with a tick.
+    const CHECK_ICON_PATHS = ['M2.7 2.7h10.6v10.6H2.7z', 'M5.3 8.15l1.95 2 3.5-4.05']
+    const CHECK_ICON_MARKUP =
+      '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      CHECK_ICON_PATHS.map(
+        (d) =>
+          '<path d="' + d + '" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
+      ).join('') +
+      '</svg>'
+
     function TrashIcon() {
       return jsx('svg', {
         width: 16,
@@ -158,6 +330,36 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // The multi-select mark: a checkbox square with a tick, so the header entry
+    // reads as "select rows" rather than "delete".
+    function CheckIcon() {
+      return jsx('svg', {
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+        children: CHECK_ICON_PATHS.map((d, index) =>
+          jsx('path', { d, stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, index),
+        ),
+      })
+    }
+
+    // --- host view resync (fork) ----------------------------------------------
+    //
+    // 官方聊天视图按 append 事件渲染，不会因后续 replace 撤销已经画出来的行，
+    // 所以删除落地后必须重建历史源（官方 Session.resync()），被删的行才会当场
+    // 消失（不用重启/切会话）。无此面时静默退化为插件自己的隐藏表。
+
+    let clientSessions = null
+
+    function resyncHostView(sessionId) {
+      try {
+        const session = clientSessions?.binding?.(sessionId)?.session
+        if (session && typeof session.resync === 'function') Promise.resolve(session.resync()).catch(() => {})
+      } catch { /* 无此面时退化为插件自己的隐藏表 */ }
+    }
+
     // --- controller -----------------------------------------------------------
 
     class DeletionController {
@@ -168,15 +370,33 @@ window.__ModuleLoader__.load({
         this.animateOnce = false
         this.view = Object.freeze({
           hidden: new Map(),
+          // replacement seq -> the seq it was recorded as shadowing. See hiddenViaOf.
+          hiddenVia: new Map(),
           surface: new Set(),
+          // The seqs the host would accept a turn-delete for (advertised, not
+          // guessed): the entry appears only on those rows.
+          turnSeqs: new Set(),
           replyTurns: new Set(),
+          edits: new Map(),
+          markerTurns: new Set(),
           surfaceReady: false,
           surfaceThrough: -1,
+          // The host reports a running turn (or a compaction) so the dialog can
+          // say that a delete will stop the generation first.
+          busy: false,
           loaded: false,
           loadError: false,
           dialog: null,
+          // Multi-select: while `selecting` is on every deletable row offers a
+          // checkbox, and one request lands every checked window at once.
+          selecting: false,
+          // selectionKey -> target, so a row keeps its mark across refreshes.
+          selected: new Map(),
           pending: false,
           failure: null,
+          // How many unrelated nodes the last attempt reported it would also
+          // remove (the forced-confirmation prompt).
+          foreignCount: 0,
           revision: 0,
         })
       }
@@ -230,12 +450,31 @@ window.__ModuleLoader__.load({
             for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
               if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : 'message')
             }
+            const hiddenVia = hiddenViaOf(data.hidden)
             const surface = new Set()
             for (const seq of Array.isArray(data.surface) ? data.surface : []) surface.add(seq)
+            const turnSeqs = new Set()
+            for (const seq of Array.isArray(data.turnSeqs) ? data.turnSeqs : []) turnSeqs.add(seq)
             const replyTurns = new Set()
             for (const turn of Array.isArray(data.replyTurns) ? data.replyTurns : []) replyTurns.add(turn)
+            const edits = new Map()
+            for (const pair of Array.isArray(data.edits) ? data.edits : []) {
+              if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'number') edits.set(pair[0], pair[1])
+            }
+            const markerTurns = new Set()
+            for (const turn of Array.isArray(data.markerTurns) ? data.markerTurns : []) {
+              if (typeof turn === 'number') markerTurns.add(turn)
+            }
+            // 消息 id → seq：snapshot 缺行时按 key 里的 id 反查（官方的复制在，
+            // 我们的删除就也该在）。
+            const ids = {}
+            if (data.ids !== null && typeof data.ids === 'object') {
+              for (const [id, seq] of Object.entries(data.ids)) {
+                if (typeof seq === 'number') ids[id] = seq
+              }
+            }
             const surfaceThrough = typeof data.lastSeq === 'number' ? data.lastSeq : -1
-            this.publish({ hidden, surface, replyTurns, surfaceReady: true, surfaceThrough, loaded: true, loadError: false })
+            this.publish({ hidden, hiddenVia, surface, turnSeqs, replyTurns, edits, markerTurns, ids, busy: data.busy === true, surfaceReady: true, surfaceThrough, loaded: true, loadError: false })
           })
           .catch(() => {
             this.publish({ loadError: true })
@@ -247,6 +486,112 @@ window.__ModuleLoader__.load({
         return pending
       }
 
+      /**
+       * 撤回一条还没落盘的排队消息（宿主的输入队列）。
+       *
+       * @param {string} key - 行的 flow key。
+       * @returns {Promise<void>} 撤回完成。
+       */
+      async recallQueue(key) {
+        const response = await fetch(`${ROUTE_PREFIX}/queue-remove`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: this.sessionId, key }),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || !data.ok) throw new Error(data && data.error ? String(data.error) : `HTTP ${response.status}`)
+      }
+
+      // Entering/leaving multi-select. Leaving drops the selection, so a later
+      // entry never starts with rows the user no longer sees as marked.
+      setSelecting(on) {
+        if (this.view.pending) return
+        const selecting = on === true
+        if (selecting === this.view.selecting) return
+        this.publish({ selecting, selected: selecting ? this.view.selected : new Map(), dialog: null, failure: null, foreignCount: 0 })
+      }
+
+      toggleSelected(key, target) {
+        if (this.view.pending || typeof key !== 'string' || key === '' || target === null || target === undefined) return
+        const selected = new Map(this.view.selected)
+        if (selected.has(key)) selected.delete(key)
+        else selected.set(key, target)
+        this.publish({ selected })
+      }
+
+      // The batch entry: with "ask" on it opens the confirmation dialog, with it
+      // off it deletes straight away and only surfaces a dialog when the attempt
+      // failed (a silent failure would have nowhere to go).
+      requestBatch() {
+        const count = this.view.selected.size
+        if (count === 0 || this.view.pending) return
+        if (getPrefs().ask) {
+          this.publish({ dialog: { mode: 'batch', count }, failure: null, foreignCount: 0 })
+          return
+        }
+        void this.performBatch().then((result) => {
+          if (result.failure !== null) this.publish({ dialog: { mode: 'batch', count }, pending: false, failure: result.failure })
+        })
+      }
+
+      // One request carries every selected target. The host fuses the windows
+      // and lands them back to back, so a batch can never land half of itself.
+      async performBatch(options) {
+        if (this.view.pending) return { failure: null }
+        const force = options !== undefined && options.force === true
+        const requested = [...this.view.selected.values()]
+        if (requested.length === 0) return { failure: null }
+        this.publish({ pending: true, failure: null, foreignCount: 0 })
+        try {
+          await this.load(true)
+          // A target the fresh surface no longer holds means the log moved under
+          // the selection: refuse the whole batch instead of landing the part
+          // that still resolves.
+          const resolved = requested.map((target) => this.resolveTarget(target))
+          if (resolved.some((target) => target === null || target === undefined)) {
+            this.publish({ pending: false, failure: 'stale' })
+            return { failure: 'stale' }
+          }
+          const targets = resolved.map((target) => {
+            const out = { mode: target.mode }
+            if (typeof target.seq === 'number') out.seq = target.seq
+            if (typeof target.turn === 'number') out.turn = target.turn
+            if (typeof target.messageId === 'string') out.messageId = target.messageId
+            return out
+          })
+          const res = await fetch(`${ROUTE_PREFIX}/delete`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId: this.sessionId, targets, ...(force ? { force: true } : {}) }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || !data.ok) {
+            const code = data && data.code ? String(data.code) : 'generic'
+            const foreignCount = data && data.details && typeof data.details.foreign === 'number' ? data.details.foreign : 0
+            this.publish({ pending: false, failure: code, foreignCount })
+            // `partial` means the log moved between two appends: re-read so the
+            // transcript shows what actually landed, not the pre-batch picture.
+            if (code === 'partial') await this.load(true)
+            return { failure: code }
+          }
+          const hidden = new Map(this.view.hidden)
+          for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
+            if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : 'message')
+          }
+          const hiddenVia = new Map(this.view.hiddenVia)
+          for (const [via, seq] of hiddenViaOf(data.hidden)) hiddenVia.set(via, seq)
+          this.animateOnce = true
+          // Leaving the mode after a landed batch keeps the next click an
+          // ordinary delete: the marks are gone, so staying would only widen it.
+          this.publish({ pending: false, selecting: false, dialog: null, hidden, hiddenVia, selected: new Map(), loaded: true, loadError: false })
+          resyncHostView(this.sessionId)
+          return { failure: null }
+        } catch {
+          this.publish({ pending: false, failure: 'generic' })
+          return { failure: 'generic' }
+        }
+      }
+
       open(target) {
         this.load()
         this.publish({ dialog: target, failure: null })
@@ -254,37 +599,100 @@ window.__ModuleLoader__.load({
 
       close() {
         if (this.view.pending) return
-        this.publish({ dialog: null, failure: null })
+        this.publish({ dialog: null, failure: null, foreignCount: 0 })
       }
 
-      async confirm() {
+      // `force` re-submits after the "the window also swallows N unrelated
+      // nodes" report, which is the only refusal the dialog turns into a second
+      // question instead of a dead end.
+      async confirm(options) {
+        const force = options !== undefined && options.force === true
         const target = this.view.dialog
-        if (target === null || this.view.pending) return
-        this.publish({ pending: true, failure: null })
+        if (target !== null && typeof target === 'object' && target.mode === 'batch') {
+          await this.performBatch({ force })
+          return
+        }
+        await this.perform(target, { force })
+      }
+
+      // The entry every action uses. With "ask" on, it opens the confirmation
+      // dialog as before. With it off, it deletes straight away - and since a
+      // silent failure would have nowhere to surface, a failed attempt opens the
+      // dialog carrying its error so the user can retry or cancel.
+      async trigger(target) {
+        if (target === null || target === undefined || this.view.pending) return
+        if (getPrefs().ask) {
+          this.open(target)
+          return
+        }
+        const result = await this.perform(target)
+        if (result.failure !== null) this.publish({ dialog: target, pending: false, failure: result.failure })
+      }
+
+      async perform(requested, options) {
+        if (requested === null || this.view.pending) return { failure: null }
+        const force = options !== undefined && options.force === true
+        this.publish({ pending: true, failure: null, foreignCount: 0 })
         try {
-          const res = await fetch(`${ROUTE_PREFIX}/delete`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: this.sessionId, ...target }),
-          })
-          const data = await res.json().catch(() => ({}))
-          if (!res.ok || !data.ok) {
-            this.publish({ pending: false, failure: data && data.code ? String(data.code) : 'generic' })
-            return
+          // The live node can move while the dialog sits open: another producer
+          // (dsh-edit-turn) rewrites the message in place, and the replacement
+          // this row pointed at is shadowed by the time we submit. Re-read the
+          // snapshot, aim at the current chain head, and retry once when the
+          // first attempt reports content that has already left the context.
+          await this.load(true)
+          let target = this.resolveTarget(requested)
+          let result = await this.deleteOnce(target, force)
+          if (!result.ok && result.code === 'already-deleted') {
+            await this.load(true)
+            const next = this.resolveTarget(target)
+            if (next.seq !== target.seq) {
+              target = next
+              result = await this.deleteOnce(next, force)
+            }
           }
+          if (!result.ok) {
+            const foreignCount = result.details && typeof result.details.foreign === 'number' ? result.details.foreign : 0
+            this.publish({ pending: false, failure: result.code, foreignCount })
+            return { failure: result.code }
+          }
+          const data = result.data
           const hidden = new Map(this.view.hidden)
           for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
             if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : target.mode)
           }
+          const hiddenVia = new Map(this.view.hiddenVia)
+          for (const [via, seq] of hiddenViaOf(data.hidden)) hiddenVia.set(via, seq)
           this.animateOnce = true
-          this.publish({ pending: false, dialog: null, hidden, loaded: true, loadError: false })
-          /* 重建官方聊天视图的历史源：被删的行当场消失，不必重启。 */
-          try {
-            const session = clientSessions?.binding?.(this.sessionId)?.session
-            if (session && typeof session.resync === 'function') Promise.resolve(session.resync()).catch(() => {})
-          } catch { /* 无此面时退化为插件自己的隐藏表 */ }
+          this.publish({ pending: false, dialog: null, hidden, hiddenVia, loaded: true, loadError: false })
+          resyncHostView(this.sessionId)
+          return { failure: null }
         } catch {
           this.publish({ pending: false, failure: 'generic' })
+          return { failure: 'generic' }
+        }
+      }
+
+      // Map a dialog target onto the current chain head, so a row that another
+      // producer rewrote in place is deleted through its live replacement.
+      resolveTarget(target) {
+        if (!target || typeof target.seq !== 'number' || this.view.edits.size === 0) return target
+        const chain = chainSeqs(target.seq, this.view.edits)
+        const seq = chain[chain.length - 1]
+        return seq === target.seq ? target : { ...target, seq }
+      }
+
+      async deleteOnce(target, force) {
+        const res = await fetch(`${ROUTE_PREFIX}/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: this.sessionId, ...target, ...(force === true ? { force: true } : {}) }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (res.ok && data.ok) return { ok: true, data }
+        return {
+          ok: false,
+          code: data && data.code ? String(data.code) : 'generic',
+          details: data && data.details ? data.details : undefined,
         }
       }
 
@@ -333,6 +741,28 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // The second entry: delete the WHOLE turn the row belongs to - the prompt
+    // included - as one range replace. Only a human prompt anchors it; an
+    // injected context row or a reply row is not the turn's own question.
+    function turnTargetFor(node) {
+      if (node.kind !== 'user') return null
+      const data = node.data || {}
+      const seq = typeof data.seq === 'number' ? data.seq : node.anchorSeq
+      return typeof seq === 'number' ? { mode: 'turn', seq, label: 'turn' } : null
+    }
+
+    // Stable identity of one selectable target across snapshot refreshes: a
+    // message/step addresses a durable seq, a reply/turn a turn number. The key
+    // is what the controller keys its selection map by, so a re-read that moves
+    // a row's live seq cannot silently keep a stale mark.
+    function selectionKey(target) {
+      if (!target || typeof target !== 'object') return ''
+      if (typeof target.seq === 'number') return target.mode + ':' + String(target.seq)
+      if (typeof target.turn === 'number') return target.mode + ':t' + String(target.turn)
+      if (typeof target.messageId === 'string') return target.mode + ':m' + target.messageId
+      return ''
+    }
+
     function seqsFor(node) {
       const data = node.data || {}
       const out = []
@@ -368,17 +798,206 @@ window.__ModuleLoader__.load({
       return out
     }
 
-    function isRowHidden(hidden, seqs) {
+    // Process group rows use the composite key `["process", anchorMemberKey,
+    // part]` (ui-chat's ProcessState). The second element names the member node
+    // the group is anchored to, which is the node the group row must follow.
+    function groupAnchorKey(key) {
+      if (!key.startsWith('["process"')) return undefined
+      try {
+        const parsed = JSON.parse(key)
+        if (Array.isArray(parsed) && parsed[0] === 'process' && typeof parsed[1] === 'string') return parsed[1]
+      } catch {
+        // not a composite key
+      }
+      return undefined
+    }
+
+    // Other producers can rewrite a message in place through a replacement
+    // (dsh-edit-turn does this for an edited message). The transcript row then
+    // stays anchored to the original seq while the model context holds the
+    // replacement, so the host exposes `edits: from -> to`. A row is live while
+    // any seq of its chain is on the surface, and an action must address the
+    // chain head.
+    function chainSeqs(seq, edits) {
+      const out = [seq]
+      const seen = new Set([seq])
+      let current = seq
+      for (let hop = 0; hop < 64; hop += 1) {
+        const next = edits.get(current)
+        if (typeof next !== 'number' || seen.has(next)) break
+        out.push(next)
+        seen.add(next)
+        current = next
+      }
+      return out
+    }
+
+    function expandSeqs(seqs, edits) {
+      if (edits.size === 0) return seqs
+      const out = []
+      for (const seq of seqs) {
+        for (const value of chainSeqs(seq, edits)) {
+          if (!out.includes(value)) out.push(value)
+        }
+      }
+      return out
+    }
+
+    function liveTarget(target, edits) {
+      if (!target || typeof target.seq !== 'number' || edits.size === 0) return target
+      const chain = chainSeqs(target.seq, edits)
+      const seq = chain[chain.length - 1]
+      return seq === target.seq ? target : { ...target, seq }
+    }
+
+    // Index a deletion by the REPLACEMENT it landed, not only by the seq it
+    // shadowed. A deleted message leaves a carrier standing in its row, and the
+    // transcript row names the live node (the carrier), so a row checked against
+    // 'hidden' alone never matches: the deletion succeeds, the model context
+    // loses the message, and the row is simply never hidden - an empty bubble
+    // left behind. The link is already on every hidden entry ('replacement'), so
+    // it is indexed here rather than derived from 'edits': that chain
+    // deliberately excludes this plugin's own carriers (they rewrite context,
+    // not content) and so cannot bridge the gap.
+    function hiddenViaOf(items) {
+      const via = new Map()
+      for (const item of Array.isArray(items) ? items : []) {
+        if (item && typeof item.seq === 'number' && typeof item.replacement === 'number') via.set(item.replacement, item.seq)
+      }
+      return via
+    }
+
+    function isRowHidden(hidden, hiddenVia, seqs) {
       for (const seq of seqs) {
         if (hidden.has(seq)) return true
+        if (hiddenVia !== undefined && hiddenVia.has(seq)) return true
       }
       return false
     }
 
     // --- dom enhancement ------------------------------------------------------
 
-    const rowActions = new WeakMap()
-    const thinkActions = new WeakMap()
+    // Every node this plugin injects carries its own namespace attribute
+    // (interop contract I3). Two lookups depend on it: an injection adopts the
+    // host an earlier apply left in the row instead of stacking a second button
+    // beside it, and a dispose finds its own nodes again. A WeakMap can do
+    // neither job on its own - it dies with the module instance while the DOM
+    // does not, and a re-apply (HMR, plugin toggle, bundle-group reload) starts
+    // with fresh module state over the very same page.
+    const HOST_MARK = 'data-dshdt-action-host'
+    const TURN_CLASS = 'dshdt-turn'
+    const THINK_MARK = 'data-dshdt-think-action'
+    const HOST_CLASS = 'dshdt-action-host'
+    const THINK_CLASS = 'dshdt-think-action'
+
+    let rowActions = new WeakMap()
+    let thinkActions = new WeakMap()
+
+    function isThinkHost(host) {
+      return host.getAttribute(THINK_MARK) === '1' || host.classList.contains(THINK_CLASS)
+    }
+
+    // Our own host inside `scope` (a message row, a reasoning card), when an
+    // earlier apply left one behind. The namespace attribute is the lookup the
+    // injector must run before building anything; the class is the fallback for
+    // a host injected by a build that predates the attribute, so an upgrade
+    // adopts that one too instead of stacking a ghost next to it. Only nodes
+    // carrying this plugin's own attribute or class can ever match (I3).
+    function findOwnedHost(scope, wantThink) {
+      for (const host of scope.querySelectorAll('[' + HOST_MARK + '="1"]')) {
+        if (isThinkHost(host) === wantThink) return host
+      }
+      for (const host of scope.querySelectorAll('.' + HOST_CLASS)) {
+        if (isThinkHost(host) === wantThink) return host
+      }
+      return null
+    }
+
+    // Reuse `host` - stamping the namespace on a node an older build left, and
+    // rebuilding a button it lost - or build the host this injection needs.
+    function adoptHost(host, kind) {
+      if (host === null) host = document.createElement('span')
+      host.className = kind === 'think' ? HOST_CLASS + ' ' + THINK_CLASS : HOST_CLASS
+      host.setAttribute(HOST_MARK, '1')
+      if (kind === 'think') host.setAttribute(THINK_MARK, '1')
+      let button = host.querySelector('button.dshdt-action')
+      if (button === null) {
+        button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'dshdt-action dshdt-row-action'
+        button.innerHTML = ICON_MARKUP
+        host.appendChild(button)
+      }
+      // The row host carries this plugin's second action as well: delete the
+      // whole turn. It rides in the SAME host -
+      // the trash action's namespace, its selector and its one-host-per-row
+      // contract are untouched - under its own class, and the reasoning host
+      // never gets one (a reasoning card owns no turn).
+      let turn = null
+      if (kind !== 'think') {
+        turn = host.querySelector('.' + TURN_CLASS)
+        if (turn === null) {
+          turn = document.createElement('button')
+          turn.type = 'button'
+          turn.className = TURN_CLASS + ' dshdt-row-action'
+          turn.innerHTML = TURN_ICON_MARKUP
+          host.appendChild(turn)
+        }
+      }
+      // The multi-select checkbox rides in the same host (same namespace, same
+      // adoption rule); it is only ever VISIBLE while the mode is on.
+      let check = null
+      if (kind !== 'think') {
+        check = host.querySelector('.dshdt-check')
+        if (check === null) {
+          check = document.createElement('button')
+          check.type = 'button'
+          check.className = 'dshdt-check dshdt-row-action'
+          check.innerHTML = CHECK_ICON_MARKUP
+          host.appendChild(check)
+        }
+      }
+      return { host, button, turn, check }
+    }
+
+    // Drop every node this plugin injected. Matched through this plugin's own
+    // namespace, never by position: the host's own buttons, a sibling plugin's
+    // nodes and the React-rendered overlay are not ours to remove (I3). Nodes
+    // React owns are deliberately left alone - removing one behind React's back
+    // breaks its own unmount. The style tag stays too: it is deduplicated by its
+    // own marker further up, and dropping it here would strip the CSS from an
+    // instance that has already re-applied.
+    function sweepInjectedNodes() {
+      for (const host of document.querySelectorAll('[' + HOST_MARK + '="1"]')) host.remove()
+      for (const host of document.querySelectorAll('.' + HOST_CLASS)) host.remove()
+      // A toggle parked on a row is not inside any host, so it is swept by name.
+      for (const node of document.querySelectorAll('.dshdt-check')) node.remove()
+      // These entries now point at detached nodes; the next injection re-adopts
+      // from the DOM instead of trusting them.
+      rowActions = new WeakMap()
+      thinkActions = new WeakMap()
+    }
+
+    // Hidden-row attribution (interop contract §4). A row can be hidden by more
+    // than one plugin, and each owner records its own claim on the row, so a
+    // restore must only ever drop the claim this plugin owns. Clearing inline
+    // display while another owner still holds the row would reveal content that
+    // plugin deliberately hid (edit-turn / rerun-turn rewriting a row in place).
+    const HIDE_OWNERS = [
+      ['dshdt', 'data-dshdt-hidden', 'dshdtHidden'],
+      ['dshet', 'data-dshet-hidden', 'dshetHidden'],
+      ['dsrr', 'data-dsrr-hidden', 'dsrrHidden'],
+    ]
+
+    // Does a plugin other than the owner still declare this node hidden?
+    function foreignHideOn(row, own) {
+      for (const [key, attr, prop] of HIDE_OWNERS) {
+        if (key === own) continue
+        if (row.dataset && row.dataset[prop] === '1') return true
+        if (typeof row.hasAttribute === 'function' && row.hasAttribute(attr)) return true
+      }
+      return false
+    }
 
     function setRowHidden(row, hide, animate) {
       if (hide) {
@@ -410,7 +1029,10 @@ window.__ModuleLoader__.load({
       if (row.dataset.dshdtHidden !== '1') return
       delete row.dataset.dshdtHidden
       row.classList.remove('dshdt-collapsing')
-      row.style.display = ''
+      // Another component may still hold this row hidden: drop our own claim and
+      // our collapse styles, but leave display:none in force until that owner
+      // lifts its hide itself. Never reveal a row we do not own.
+      row.style.display = foreignHideOn(row, 'dshdt') ? 'none' : ''
       row.style.height = ''
       row.style.opacity = ''
       row.style.marginTop = ''
@@ -423,32 +1045,94 @@ window.__ModuleLoader__.load({
       const entry = rowActions.get(row)
       if (!entry) return
       entry.host.remove()
+      // The toggle may be on the row rather than in the host while the mode is
+      // on, so the row is swept of direct children that belong to the host.
+      for (const node of row.querySelectorAll('.dshdt-check')) {
+        if (node.parentElement === row) node.remove()
+      }
       rowActions.delete(row)
+      delete row.dataset.dshdtSelect
+      row.classList.remove('dshdt-select-on', 'dshdt-checked')
     }
 
-    function injectRowAction(row, node, target, controller, t) {
-      const label = t(`action.tooltip.${target.label}`)
+    function injectRowAction(row, node, target, turnTarget, view, controller, t, pickTarget) {
+      // A row can carry the multi-select badge without carrying a hover action:
+      // a turn's answer text has no row-level scope of its own, only a reply
+      // scope, and that scope already lives in the reply action strip.
+      const badgeOnly = target === null
+      const pick = pickTarget === undefined || pickTarget === null ? target : pickTarget
+      const label = badgeOnly ? '' : t(`action.tooltip.${target.label}`)
       let entry = rowActions.get(row)
       if (!entry) {
-        const host = document.createElement('span')
-        host.className = 'dshdt-action-host'
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.className = 'dshdt-action dshdt-row-action'
-        button.innerHTML = ICON_MARKUP
-        host.appendChild(button)
-        entry = { host, button }
+        // Never a second host on a row that already carries one: an earlier
+        // apply's node is adopted as it is (no remove + re-insert, contract §5).
+        entry = adoptHost(findOwnedHost(row, false), 'row')
         rowActions.set(row, entry)
       }
-      const { host, button } = entry
+      const { host, button, turn, check } = entry
+      if (badgeOnly) host.dataset.dshdtBadgeOnly = '1'
+      else delete host.dataset.dshdtBadgeOnly
       if (button.getAttribute('aria-label') !== label) {
         button.setAttribute('aria-label', label)
         button.setAttribute('title', label)
       }
-      button.onclick = (event) => {
-        event.preventDefault()
-        event.stopPropagation()
-        controller.open(target)
+      button.onclick = badgeOnly
+        ? null
+        : (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            controller.trigger(target)
+          }
+      // The second action is wired only where a turn target exists (and stays
+      // hidden by the row attribute otherwise), so a row can never offer an
+      // operation the host would refuse for the wrong reason.
+      if (!badgeOnly && turn !== null && turn !== undefined) {
+        const turnLabel = t('action.tooltip.turn')
+        if (turn.getAttribute('aria-label') !== turnLabel) {
+          turn.setAttribute('aria-label', turnLabel)
+          turn.setAttribute('title', turnLabel)
+        }
+        turn.onclick =
+          turnTarget === null || turnTarget === undefined
+            ? null
+            : (event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                controller.trigger(turnTarget)
+              }
+      }
+      // Multi-select: the same host carries the toggle. Outside selection mode
+      // it enters the mode AND marks this row, so one click both opens the bar
+      // and shows what the next click would do.
+      if (check !== null && check !== undefined) {
+        const key = selectionKey(pick)
+        const selecting = view.selecting === true
+        const selected = selecting && key !== '' && view.selected.has(key)
+        if (selecting) {
+          row.dataset.dshdtSelect = '1'
+          row.classList.add('dshdt-select-on')
+          // Physically move the node onto the row for the duration of the
+          // mode; the same element and handler go back to the host after.
+          if (check.parentElement !== row) row.appendChild(check)
+        } else {
+          delete row.dataset.dshdtSelect
+          row.classList.remove('dshdt-select-on')
+          if (check.parentElement !== host) host.appendChild(check)
+        }
+        if (selected) row.classList.add('dshdt-checked')
+        else row.classList.remove('dshdt-checked')
+        const checkLabel = selected ? t('action.tooltip.selected') : t('action.tooltip.select')
+        if (check.getAttribute('aria-label') !== checkLabel) {
+          check.setAttribute('aria-label', checkLabel)
+          check.setAttribute('title', checkLabel)
+        }
+        check.setAttribute('aria-pressed', selected ? 'true' : 'false')
+        check.onclick = (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!controller.view.selecting) controller.setSelecting(true)
+          controller.toggleSelected(key, pick)
+        }
       }
       const anchor = node.kind === 'user' || node.kind === 'steering' ? row.querySelector('[class*="_actions"]') : null
       if (anchor) {
@@ -476,14 +1160,9 @@ window.__ModuleLoader__.load({
       const label = t('action.tooltip.step')
       let entry = thinkActions.get(think)
       if (!entry) {
-        const host = document.createElement('span')
-        host.className = 'dshdt-action-host dshdt-think-action'
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.className = 'dshdt-action dshdt-row-action'
-        button.innerHTML = ICON_MARKUP
-        host.appendChild(button)
-        entry = { host, button }
+        // A reasoning card lives inside its message row, so the row lookup above
+        // must not confuse the two: each kind adopts only its own host.
+        entry = adoptHost(findOwnedHost(think, true), 'think')
         thinkActions.set(think, entry)
       }
       const { host, button } = entry
@@ -494,7 +1173,7 @@ window.__ModuleLoader__.load({
       button.onclick = (event) => {
         event.preventDefault()
         event.stopPropagation()
-        controller.open(target)
+        controller.trigger(target)
       }
       if (host.parentElement !== think) think.appendChild(host)
     }
@@ -525,26 +1204,177 @@ window.__ModuleLoader__.load({
       return Boolean(closing && closing.finalNode && closing.finalNode.messageId !== undefined)
     }
 
+    // Node kinds that carry visible conversation content, and the turn-level
+    // disclosure rows that must go with them. A failure card ("处理失败"), a
+    // process disclosure ("已思考", "用时 N 秒"), a retry notice or a turn tail is
+    // drawn from the TURN, not from a surface node, so shadowing the nodes a
+    // delete aimed at leaves it behind - a deleted failed turn keeps an orphaned
+    // card. A turn is gone once none of its content rows is visible, and its
+    // disclosure rows leave with it.
+    const CONTENT_KINDS = new Set(['user', 'context', 'steering', 'tool-call', 'assistant-step'])
+    const DISCLOSURE_KINDS = new Set(['turn-error', 'model-retry', 'turn-tail', 'turn-process'])
+
+    /** 调试开关：`localStorage['dsh-delete-turn:debug'] = '1'` 时打印跳过原因。 */
+    function debugOn() {
+      try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem('dsh-delete-turn:debug') === '1'
+      } catch {
+        return false
+      }
+    }
+
+    const debugSeen = new Set()
+
+    /**
+     * 打一条「这行为什么没有删除入口」的诊断；同一个 key 只打一次。
+     *
+     * @param {string} key - flow key。
+     * @param {Element} row - 行元素。
+     * @param {string} reason - 原因。
+     */
+    function debugSkip(key, row, reason) {
+      if (!debugOn()) return
+      const stamp = key + '|' + reason
+      if (debugSeen.has(stamp)) return
+      debugSeen.add(stamp)
+      try {
+        console.info('[dshdt] skip', {
+          reason,
+          key,
+          flowKind: row.getAttribute('data-chat-flow-kind'),
+          turn: row.getAttribute('data-chat-turn'),
+          text: String(row.innerText ?? '').slice(0, 24),
+        })
+      } catch {
+        // console 不可用就算了。
+      }
+    }
+
+    const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+    const USERISH_FLOW_KINDS = new Set(['user', 'steering', 'context'])
+
+    /**
+     * 从行 key 里恢复一个「用户消息」节点。
+     *
+     * snapshot 里没有这一行，不代表它不能删：官方的复制按钮就在同一行上。
+     * 宿主没有把 seq 写到 DOM 上，但 flow-key 里通常带着消息 id——用 `/state`
+     * 下发的 `ids`（id → seq）反查；再退一步，取 key 里落在 surface 上的数字。
+     *
+     * @param {string} key - `data-chat-flow-key`。
+     * @param {object} view - 插件状态（含 ids / surface）。
+     * @returns {object|null} 合成节点；恢复不出来时为 null。
+     */
+    function nodeFromKey(key, view) {
+      if (typeof key !== 'string' || key === '') return null
+      const ids = view !== null && view !== undefined && typeof view.ids === 'object' && view.ids !== null ? view.ids : {}
+      for (const match of key.matchAll(UUID_PATTERN)) {
+        const seq = ids[match[0]]
+        if (typeof seq === 'number') return { kind: 'user', data: { seq }, anchorSeq: seq }
+      }
+      // key 里没有 id：取最大、且确实在表面上的数字（flow key 常见形态是
+      // `["user", 72]` 或 `user-72`）。
+      let best = -1
+      for (const match of key.matchAll(/\d+/g)) {
+        const value = Number(match[0])
+        if (!Number.isSafeInteger(value)) continue
+        if (view.surface instanceof Set && !view.surface.has(value)) continue
+        if (value > best) best = value
+      }
+      return best >= 0 ? { kind: 'user', data: { seq: best }, anchorSeq: best } : null
+    }
+
     function applyDom(snapshot, view, controller, t) {
       if (!snapshot || !snapshot.nodes || typeof snapshot.nodes.get !== 'function') return
       const animate = controller.consumeAnimate()
       const rows = document.querySelectorAll('[data-chat-flow-key]')
       let maxSeq = -1
+
+      // Turns that still have a visible content row. Computed from the ledger
+      // (not from DOM heights) so it is stable across the pass.
+      const contentTurns = new Set()
+      for (const row of rows) {
+        const key = row.getAttribute('data-chat-flow-key')
+        if (!key) continue
+        const node = snapshot.nodes.get(key)
+        if (!node || !CONTENT_KINDS.has(node.kind)) continue
+        const turn = row.getAttribute('data-chat-turn')
+        if (turn === null || turn === '') continue
+        if (row.dataset.dshdtHidden === '1' || foreignHideOn(row, 'dshdt')) continue
+        const seqs = expandSeqs(seqsFor(node), view.edits)
+        if (isRowHidden(view.hidden, view.hiddenVia, seqs)) continue
+        contentTurns.add(turn)
+      }
+
       for (const row of rows) {
         if (!(row instanceof HTMLElement)) continue
         const key = row.getAttribute('data-chat-flow-key')
         if (!key) continue
-        const node = snapshot.nodes.get(key)
-        if (!node) continue
-        const seqs = seqsFor(node)
+        // A deletion opens a bookkeeping turn to host its empty carrier; the
+        // host still draws a process row for it, so hide the whole turn.
+        const turn = row.getAttribute('data-chat-turn')
+        if (turn !== null && view.markerTurns.has(Number(turn))) {
+          setRowHidden(row, true, animate)
+          removeRowAction(row)
+          delete row.dataset.dshdtNoTarget
+          continue
+        }
+        let node = snapshot.nodes.get(key)
+        if (!node) {
+          const flowKind = row.getAttribute('data-chat-flow-kind')
+          const userish = flowKind === null || flowKind === '' || USERISH_FLOW_KINDS.has(flowKind)
+          if (userish) node = nodeFromKey(key, view)
+        }
+        if (!node) {
+          const flowKindName = row.getAttribute('data-chat-flow-kind')
+          const pendingUserish = flowKindName === null || flowKindName === '' || USERISH_FLOW_KINDS.has(flowKindName)
+          if (pendingUserish) {
+            debugSkip(key, row, 'queued')
+            injectQueueAction(row, key, controller)
+            continue
+          }
+          debugSkip(key, row, 'no-node')
+          // Process group rows carry a composite key ("["process", memberKey,
+          // part]") and wrap ordinary member nodes. Hide the group together
+          // with its anchor member, so deleting a turn's content leaves no
+          // process chip behind.
+          const anchorKey = groupAnchorKey(key)
+          const anchor = anchorKey === undefined ? undefined : snapshot.nodes.get(anchorKey)
+          if (anchor !== undefined) {
+            const seqs = expandSeqs(seqsFor(anchor), view.edits)
+            setRowHidden(row, isRowHidden(view.hidden, view.hiddenVia, seqs), animate)
+          }
+          continue
+        }
+        const seqs = expandSeqs(seqsFor(node), view.edits)
         for (const seq of seqs) if (typeof seq === 'number' && seq > maxSeq) maxSeq = seq
-        const hidden = isRowHidden(view.hidden, seqs)
+        // A disclosure row follows its turn: with no visible content row left,
+        // it is an orphan and leaves too.
+        const orphaned = DISCLOSURE_KINDS.has(node.kind) && turn !== null && turn !== '' && !contentTurns.has(turn)
+        const hidden = orphaned || isRowHidden(view.hidden, view.hiddenVia, seqs)
         setRowHidden(row, hidden, animate)
-        const target = hidden ? null : targetFor(node)
-        const covered = target !== null || slotCoversRow(node)
+        const target = hidden ? null : liveTarget(targetFor(node), view.edits)
+        // A row with no scope of its own (the answer text of a turn) still earns
+        // the badge when its turn's reply is deletable: ticking it deletes that
+        // answer and keeps the prompt, which is the only scope the row owns.
+        const turnNumber = turn === null || turn === '' ? null : Number(turn)
+        const replyPick =
+          !hidden && turnNumber !== null && Number.isFinite(turnNumber) && view.replyTurns.has(turnNumber)
+            ? { mode: 'reply', turn: turnNumber, label: 'reply' }
+            : null
+        const covered = target !== null || slotCoversRow(node) || replyPick !== null
         const deletable = !hidden && covered && rowDeletable(node, seqs, view)
-        if (deletable && target !== null) injectRowAction(row, node, target, controller, t)
-        else removeRowAction(row)
+        // The turn-delete entry rides on the same gates as the delete entry: a
+        // row whose content already left the context offers neither.
+        const turnTarget =
+          deletable && turnTargetFor(node) !== null && view.turnSeqs.has(target.seq) ? liveTarget(turnTargetFor(node), view.edits) : null
+        const pickTarget = target !== null ? target : deletable ? replyPick : null
+        if (deletable && pickTarget !== null) injectRowAction(row, node, target, turnTarget, view, controller, t, pickTarget)
+        else {
+          removeRowAction(row)
+          debugSkip(key, row, hidden ? 'hidden' : target === null ? 'no-target' : !covered ? 'not-covered' : 'not-deletable')
+        }
+        if (deletable && target !== null && turnTarget !== null) row.dataset.dshdtTurn = '1'
+        else delete row.dataset.dshdtTurn
         if (!hidden && covered && !rowDeletable(node, seqs, view)) row.dataset.dshdtNoTarget = '1'
         else delete row.dataset.dshdtNoTarget
       }
@@ -563,6 +1393,108 @@ window.__ModuleLoader__.load({
       // transcript shows newer ones (a message just sent/streamed in this
       // session), refresh it so the ledger and the gates stay current.
       if (view.surfaceReady && maxSeq > view.surfaceThrough) controller.requestRefresh()
+      updateTurnNavigation()
+    }
+
+    /**
+     * 给「宿主画了、日志里还没有」的行注入撤回入口。
+     *
+     * 这类行是输入队列里的待发消息：有官方复制，没有 seq。删除它们要调宿主的
+     * 队列接口，而不是写日志。
+     *
+     * @param {Element} row - 行元素。
+     * @param {string} key - flow key（含消息 id）。
+     * @param {object} controller - 控制器。
+     */
+    function injectQueueAction(row, key, controller) {
+      let host = row.querySelector('.dshdt-queue-host')
+      if (host === null) {
+        host = document.createElement('span')
+        host.className = 'dshdt-action-host dshdt-queue-host'
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'dshdt-action dshdt-queue'
+        button.setAttribute('aria-label', '撤回排队消息')
+        button.title = '撤回排队消息'
+        button.innerHTML = ICON_MARKUP
+        if (typeof button.addEventListener === 'function') button.addEventListener('click', (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          void controller.recallQueue(key).then(
+            () => {
+              host.remove()
+              row.style.display = 'none'
+            },
+            () => {
+              button.title = '撤回失败：这条消息可能已经开始发送'
+            },
+          )
+        })
+        host.appendChild(button)
+        row.appendChild(host)
+      }
+    }
+
+    /** The turn a rail mark addresses: its label carries the real turn number. */
+    function turnOfRailMark(mark) {
+      const label = mark.getAttribute('aria-label') || mark.getAttribute('title') || ''
+      const match = /(\d+)/.exec(label)
+      return match === null ? null : Number(match[1])
+    }
+
+    /**
+     * Every turn with a row in the DOM, mapped to whether any row is visible. A
+     * turn with no row at all is absent: not empty, just not loaded.
+     */
+    function turnRowVisibility() {
+      const seen = new Map()
+      for (const row of document.querySelectorAll('[data-chat-flow-key][data-chat-turn]')) {
+        const turn = Number(row.getAttribute('data-chat-turn'))
+        if (!Number.isInteger(turn)) continue
+        const hidden =
+          row.dataset.dshdtHidden === '1' ||
+          foreignHideOn(row, 'dshdt') ||
+          (row.style !== undefined && row.style !== null && row.style.display === 'none') ||
+          (typeof row.getBoundingClientRect === 'function' && row.getBoundingClientRect().height === 0)
+        if (seen.get(turn) !== true) seen.set(turn, hidden !== true)
+      }
+      return seen
+    }
+
+    /**
+     * The official rail keeps one mark per turn of the session, including the
+     * turns whose rows are gone, so deleting a turn left a mark pointing at
+     * nothing and an empty slot. Drop the marks of turns with no visible row and
+     * re-space the rest inside the host's own ladder, centred; a turn that is
+     * merely not loaded keeps its mark. The container keeps the host's height:
+     * that height is what the host's virtualisation measures, so shrinking it
+     * unmounts the marks past the new window.
+     */
+    function updateTurnNavigation() {
+      const rows = turnRowVisibility()
+      const hiddenTurns = []
+      for (const [turn, visible] of rows) if (visible !== true) hiddenTurns.push(turn)
+      for (const nav of document.querySelectorAll('nav')) {
+        const marks = [...nav.querySelectorAll('button[data-index]')]
+        if (marks.length === 0) continue
+        const container = marks[0].parentElement
+        if (container === null || container === undefined) continue
+        const observed = Math.round((Number.parseFloat(container.style.height) - 2) / 10)
+        const total = Math.max(Number.isFinite(observed) && observed > 0 ? observed : 0, marks.length)
+        const kept = total - hiddenTurns.filter((turn) => turn <= total).length
+        const offset = kept > 0 && kept < total ? Math.floor((total - kept) / 2) : 0
+        for (const mark of marks) {
+          const turn = turnOfRailMark(mark)
+          if (turn === null) continue
+          if (hiddenTurns.includes(turn)) {
+            mark.dataset.dshdtHidden = '1'
+            continue
+          }
+          delete mark.dataset.dshdtHidden
+          const before = hiddenTurns.filter((hidden) => hidden < turn).length
+          mark.style.transform = `translate3d(0px, ${(turn - 1 - before + offset) * 10 + 1}px, 0px)`
+        }
+      }
     }
 
     // --- react entries --------------------------------------------------------
@@ -576,8 +1508,65 @@ window.__ModuleLoader__.load({
         'aria-label': label,
         title: label,
         disabled: view.pending,
-        onClick: () => controller.open({ mode: 'reply', messageId }),
+        onClick: () => controller.trigger({ mode: 'reply', messageId }),
         children: jsx(TrashIcon, {}),
+      })
+    }
+
+    // The multi-select bar. Fixed placement keeps it out of the slot's layout:
+    // `conversation.input.overlay` is drawn over the composer, so an in-flow bar
+    // would push the input area around (and re-measure it) on every toggle.
+    // Multi-select is a MODE: entering it has to be possible without hovering a
+    // row first, so the entry lives in the Session header - always visible,
+    // next to the other Session utilities. The per-row toggles only appear once
+    // the mode is on (their rows carry `data-dshdt-select` then).
+    function SelectToggle({ useDeletion, controller, t }) {
+      const view = useDeletion((state) => state)
+      const selecting = view.selecting === true
+      const label = selecting ? t('select.cancel') : t('action.tooltip.select')
+      return jsx('button', {
+        type: 'button',
+        className: selecting ? 'dshdt-header-select dshdt-header-select-on' : 'dshdt-header-select',
+        'aria-label': label,
+        'aria-pressed': selecting ? 'true' : 'false',
+        title: label,
+        disabled: view.pending,
+        onClick: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          controller.setSelecting(!selecting)
+        },
+        children: jsx(CheckIcon, {}),
+      })
+    }
+
+    function SelectionBar({ view, controller, t }) {
+      if (view.selecting !== true) return null
+      const count = view.selected.size
+      return jsxs('div', {
+        className: 'dshdt-selectbar',
+        role: 'toolbar',
+        children: [
+          jsx('span', {
+            className: 'dshdt-selectbar-count',
+            children: `${t('select.count')} ${count}${t('select.unit')}`,
+          }),
+          jsx(primitives.Button, {
+            variant: 'ghost',
+            size: 'sm',
+            disabled: view.pending,
+            onClick: () => controller.setSelecting(false),
+            children: t('select.cancel'),
+          }),
+          jsx(primitives.Button, {
+            variant: 'primary',
+            size: 'sm',
+            className: 'dshdt-danger',
+            disabled: view.pending || count === 0,
+            onClick: () => controller.requestBatch(),
+            children: view.pending ? t('dialog.pending') : t('select.delete'),
+          }),
+        ],
       })
     }
 
@@ -585,6 +1574,10 @@ window.__ModuleLoader__.load({
       const target = view.dialog
       const mode = target && typeof target.mode === 'string' ? target.mode : 'message'
       const failure = view.failure
+      // The one refusal that is a question rather than a dead end: the window
+      // also swallows N unrelated nodes. The button becomes an explicit
+      // "delete them too", and confirming re-submits with `force`.
+      const forced = failure === 'range-not-clean'
       return jsx(primitives.Modal, {
         open: target !== null,
         title: t(`dialog.title.${mode}`),
@@ -604,8 +1597,14 @@ window.__ModuleLoader__.load({
               size: 'md',
               className: 'dshdt-danger',
               disabled: view.pending,
-              onClick: () => controller.confirm(),
-              children: view.pending ? t('dialog.pending') : failure ? t('dialog.retry') : t('dialog.confirm'),
+              onClick: () => controller.confirm(forced ? { force: true } : undefined),
+              children: view.pending
+                ? t('dialog.pending')
+                : forced
+                  ? t('dialog.confirmExtra')
+                  : failure
+                    ? t('dialog.retry')
+                    : t('dialog.confirm'),
             }),
           ],
         }),
@@ -613,11 +1612,39 @@ window.__ModuleLoader__.load({
           children: [
             jsx('p', { className: 'dshdt-dialog-text', children: t(`dialog.desc.${mode}`) }),
             jsx('p', { className: 'dshdt-dialog-note', children: t('dialog.note') }),
-            failure === null
+            view.busy ? jsx('p', { className: 'dshdt-dialog-warn', children: t('dialog.busyWarning') }) : null,
+            forced
+              ? jsx('p', {
+                  className: 'dshdt-dialog-warn',
+                  children: t('dialog.extraWarning') + (view.foreignCount > 0 ? ' ×' + String(view.foreignCount) : ''),
+                })
+              : null,
+            failure === null || forced
               ? null
               : jsx('p', { className: 'dshdt-dialog-error', role: 'status', children: t(`error.${failure}`) }),
           ],
         }),
+      })
+    }
+
+    // The plugin page entry (the component row's "configure" arrow, slot
+    // `plugins.bundle.config`, key `<bundle>`). It renders the bundle page's
+    // one-liner for the manager's summary slot and the toggle card for the page.
+    function AskBeforeDeleteOption({ view, t }) {
+      const tr = typeof t === 'function' ? t : (key) => key
+      const [ask, setAsk] = react.useState(getPrefs().ask)
+      react.useEffect(() => subscribePrefs(() => setAsk(getPrefs().ask)), [])
+      if (view === 'summary') return tr(ask ? 'config.summary.ask' : 'config.summary.auto')
+      return jsxs('div', {
+        className: 'dshdt-config',
+        children: [
+          jsx(primitives.Checkbox, {
+            checked: ask,
+            label: tr('config.ask'),
+            onChange: (checked) => setAskBeforeDelete(checked),
+          }),
+          jsx('p', { className: 'dshdt-config-hint', children: tr(ask ? 'config.hint.ask' : 'config.hint.auto') }),
+        ],
       })
     }
 
@@ -650,19 +1677,20 @@ window.__ModuleLoader__.load({
       }, [snapshot, view, controller, t])
 
       return jsxs(Fragment, {
-        children: [jsx('span', { hidden: true }), jsx(ConfirmDialog, { view, controller, t })],
+        // The slot root carries this plugin's namespace as well (I3). It is
+        // React's node: the dispose sweep must not touch it.
+        children: [
+          jsx('span', { hidden: true, 'data-dshdt-overlay': '1' }),
+          jsx(SelectionBar, { view, controller, t }),
+          jsx(ConfirmDialog, { view, controller, t }),
+        ],
       })
     }
 
     // --- plugin ---------------------------------------------------------------
 
-    /* 客户端会话存储。删除成功后调官方的 Session.resync()：官方聊天视图按 append
-       事件渲染，不会因后续 replace 撤销已经画出来的行，所以必须重建历史源，
-       被删的行才会当场消失（不用重启/切会话）。 */
-    let clientSessions = null;
-
     function apply(ctx) {
-      clientSessions = { binding: (sessionId) => ctx.get('sessions')?.binding?.(sessionId) };
+      clientSessions = { binding: (sessionId) => ctx.get('sessions')?.binding?.(sessionId) }
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-delete-turn: dictionaries')
 
       const controllers = new Map()
@@ -682,6 +1710,18 @@ window.__ModuleLoader__.load({
         'dsh-delete-turn: per-session controllers',
       )
 
+      // A re-apply runs over the page the previous apply already decorated. The
+      // old nodes are still in the rows and the new module instance cannot see
+      // them through its WeakMaps, so without this sweep every apply stacks one
+      // more button per row. Only nodes carrying this plugin's own namespace are
+      // removed (contract I3).
+      ctx.effect(
+        () => () => {
+          sweepInjectedNodes()
+        },
+        'dsh-delete-turn: injected nodes',
+      )
+
       ctx.slots.inject('conversation.chat.assistant-actions', () =>
         ctx.slots.register(
           {
@@ -695,6 +1735,21 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // The always-visible door into multi-select, beside the Session utilities.
+      ctx.slots.inject('conversation.session.header.utilities', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.session.header.utilities',
+            id: 'delete-turn',
+            order: 10,
+            locale: NS,
+            inject: (sessionId) => ({ hooks: { deletion: controllerFor(sessionId) }, controller: controllerFor(sessionId) }),
+          },
+          SelectToggle,
+        ),
+      )
+
+
       ctx.slots.inject('conversation.input.overlay', () =>
         ctx.slots.register(
           {
@@ -707,9 +1762,27 @@ window.__ModuleLoader__.load({
           OverlayEntry,
         ),
       )
+
+
+      // 同一张卡也挂在包自己的页面上（`#/panel/plugins/dsh-delete-turn`），
+      // 而不是只藏在 `…/dsh-delete-turn/dsh-delete-turn` 那一层。
+      ctx.slots.inject('plugins.bundle.config', () =>
+        ctx.slots.register(
+          {
+            name: 'plugins.bundle.config',
+            key: 'dsh-delete-turn',
+            locale: NS,
+          },
+          AskBeforeDeleteOption,
+        ),
+      )
     }
 
     exports.apply = apply
+    // The settings card, exported so a composing bundle (dsh-as-aistudio) can
+    // render THE SAME component on its own page instead of re-implementing it:
+    // one source of truth for 删除 settings.
+    exports.ConfigCard = AskBeforeDeleteOption
     exports.inject = ['slots', 'locale']
     return module.exports
   },

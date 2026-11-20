@@ -4,41 +4,214 @@
 //
 //   GET  /dsh-delete-turn/state?sessionId=<id>
 //   POST /dsh-delete-turn/delete   { sessionId, mode, seq?, messageId?, turn? }
+//                                  { sessionId, targets: [{ mode, seq?, turn? }] }
 //
-// A deletion appends ONE empty `system/message` event carrying the official
+// A deletion appends ONE turn-less `user/message` carrier carrying the official
 // surface intent `{ surfaceOp: { op: 'replace', startSeq, endSeq } }` and the
-// complete shadowed-node list in `sourceEventSeqs`. Empty system messages
-// project to no model message, so the addressed content leaves the derived
-// context while the append-only log keeps every original byte. The replacement
-// message source records the deletion mode, which is how the browser half
-// rebuilds its hidden-row ledger after a reload without any private sidecar.
+// complete shadowed-node list in `sourceEventSeqs`. The carrier's content is
+// empty (or one zero-width space, see below), so the addressed content leaves
+// the derived context. The carrier source names this plugin, which is how the
+// browser half rebuilds its hidden-row ledger after a reload without any
+// private sidecar.
+//
+// FORK ADDITION (真删除, upstream has nothing like it): after the carrier
+// lands, `purgeDeletedEvents` physically erases the deleted payloads - in the
+// live log AND on disk (zstd frame-level rewrite with line-count verification
+// and an atomic tmp+rename commit). Upstream keeps every original byte on disk;
+// this fork erases them. Purge failures surface in the HTTP response body and
+// console.error - never silently.
+//
+// The fourth action (`mode: 'turn'`) deletes a WHOLE turn - prompt included - as
+// one ordinary range replace: every live surface node of that turn (prompt,
+// injected context, reply steps and tool results) is shadowed by a single
+// turn-less carrier, and the later turns stay exactly where they are. No replay
+// and no renumbering: the official surface contract needs neither, so the log
+// grows by one event and nothing else.
 //
 // The module imports nothing from the DSH SDK: `sessions`, `sessionQuery` and
 // `sessionController` are resolved through the cordis context at call time, so
 // the plugin loads on any profile and degrades to a clear HTTP failure when a
 // service is absent.
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, writeFile, rm, rename } from 'node:fs/promises'
 import { readdirSync, existsSync } from 'node:fs'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { PLUGIN_ID, PlanError, deletableReplyTurns, foldSurface, hiddenEntriesOfFold, isBusy, isSurfaceEvent, planRange } from './logic.js'
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import {
+  PLUGIN_ID,
+  PlanError,
+  contentEditPairs,
+  deletableReplyTurns,
+  foldSurface,
+  hiddenEntriesOfFold,
+  isBusy,
+  isSurfaceEvent,
+  openTurn,
+  planBatch,
+  planRange,
+  turnableSeqs,
+} from './logic.js'
 
 export const name = PLUGIN_ID
 
 const ROUTE_PREFIX = '/dsh-delete-turn'
-const SESSION_ID_RE = /^(session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const MODES = new Set(['message', 'step', 'reply'])
-// 非 surface 但会在 UI 上渲染成可见残余行的事件类型：物理擦除其内容
-const RESIDUE_TYPES = new Set(['assistant/attempt', 'llm/retry', 'llm/retry-started'])
+// A session id is an OPAQUE string to DSH: the host's own schema is
+// `z.string().min(1)`, and a named session created in the GUI (`bili-whale`,
+// stored as ~/.dsh/storages/<profile>/sessions/bili-whale.json) is exactly as
+// real as a UUID one. A UUID-only test rejected those with a 400 - the panel
+// then answered "状态加载失败" for a session that plainly exists, and a session
+// list filtered by it hid them. The character class still refuses everything
+// that could leave a path or a URL: `/`, `\`, `..` (the first character must be
+// alphanumeric, so a leading dot is already out), whitespace and control
+// characters.
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+// Stopping a running turn before the delete: the controller acknowledges the
+// cancel at once, but the loop still has to unwind - the provider stream is
+// cancelled, started tool calls commit their results in order, the partial
+// answer lands as `interrupted: true`, `turn/end` is appended and flushed. The
+// route therefore polls the log until the turn actually closes.
+const STOP_TIMEOUT_MS = 15000
+const STOP_POLL_MS = 250
+let stopWait = { timeoutMs: STOP_TIMEOUT_MS, pollMs: STOP_POLL_MS }
+
+/**
+ * Override the stop-and-delete wait budget. Production keeps the defaults; the
+ * suite shrinks them so the timeout branch stays cheap to test.
+ * @param options - `{ timeoutMs?, pollMs? }`.
+ */
+export function configureStopWait(options) {
+  stopWait = {
+    timeoutMs: options && typeof options.timeoutMs === 'number' ? options.timeoutMs : STOP_TIMEOUT_MS,
+    pollMs: options && typeof options.pollMs === 'number' ? options.pollMs : STOP_POLL_MS,
+  }
+}
+// `turn` is the fourth action: the widest ordinary range replace (every live
+// surface node of one turn). It dispatches through the same route and the same
+// planner as the other three; nothing here is special-cased.
+const MODES = new Set(['message', 'step', 'reply', 'turn'])
+
+// The one adapter line that makes a deletion invisible: `dsh-llm-pi-ai` drops a
+// user message whose converted content is empty (the official DeepSeek adapter
+// already does this natively; upstream has not added the pi-ai skip yet). When
+// that line is present, the carrier can be an empty content list and never
+// reaches any model.
+//
+// Otherwise the carrier MUST carry a zero-width space. An empty content list is
+// not a cheaper alternative, and this was measured rather than assumed: the
+// session append accepts `content: []` (it derives to a user message with no
+// blocks, priced at 4 tokens), but the adapter then hands the provider
+// `{ role: 'user', content: '' }` and the provider refuses the whole request.
+// Probed 2026-10-03 against the provider this repository deploys on
+// (cline-pass -> api.cline.bot -> Vercel deepseek/deepseek-v4.1-flash):
+//
+//   { role: 'user', content: '' }                        -> HTTP 400
+//     {"message":"user message must have content", "type":"invalid_request_error"}
+//   the same shape midway through a conversation         -> HTTP 400, same error
+//   a normal user message through the same route         -> past validation
+//     (fails only because max_tokens:1 produced no text)
+//
+// So the zero-width space is load-bearing, and its ~9 heuristic tokens (4 role
+// framing + 4 block overhead + 1 char) are the price of a deletion every
+// provider will accept. Dropping the character instead of the message is not an
+// option: an empty string is what the provider rejects.
+//
+// A global capability probe cannot relax this either. The flag is decided once
+// at load while the adapter in play depends on the session's provider, so a
+// profile holding both a DeepSeek-adapter provider and an unpatched pi-ai one
+// would write an empty carrier for the latter and break its deletions. The
+// empty carrier is therefore used only when the one adapter this plugin can
+// prove skips it is patched. The probe reads the installed adapter once at
+// load; any failure falls back to the safe carrier.
+const ADAPTER_PATCH_MARKER = 'dsh-delete-turn:skip-empty-user'
+
+function adapterDropsEmptyUserContent() {
+  try {
+    const entry = process.argv[1]
+    const require = createRequire(entry ?? import.meta.url)
+    const resolved = require.resolve('@deepseek-ai/dsh-llm-pi-ai', { paths: entry ? [dirname(entry)] : [] })
+    return readFileSync(resolved, 'utf8').includes(ADAPTER_PATCH_MARKER)
+  } catch {
+    return false
+  }
+}
+
+const SILENT_CARRIER = adapterDropsEmptyUserContent()
+
+/**
+ * The provider a session's last model request used, from its own log. The
+ * carrier shape depends on the ADAPTER behind that provider, so the decision has
+ * to be per session rather than once at load.
+ *
+ * @param events - the session's committed events.
+ * @returns the provider id, or null when the log does not name one.
+ */
+export function providerOf(events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event === null || typeof event !== 'object') continue
+    const data = event.data
+    if (data === null || typeof data !== 'object') continue
+    if (event.type === 'model/selection' && typeof data.provider === 'string' && data.provider !== '') return data.provider
+    const header = data.header
+    const config = header !== null && typeof header === 'object' ? header.config : null
+    if (event.type === 'request/header' && config !== null && typeof config === 'object' && typeof config.provider === 'string' && config.provider !== '') {
+      return config.provider
+    }
+  }
+  return null
+}
+
+/**
+ * Whether the adapter serving `provider` drops an empty user message before it
+ * reaches the wire. The DeepSeek adapter does it natively (its converter skips
+ * `role === "user" | "assistant"` with no content) and is the one adapter whose
+ * extension hooks include `prepareExtensions`; pi-ai carries the same
+ * `resolveImageAccess` but no `prepareExtensions`.
+ *
+ * @param ctx - plugin context, for the `llm` registry.
+ * @param provider - provider id from the session log.
+ * @returns true only when the adapter in play is the proven one.
+ */
+export function adapterDropsEmptyUserContentFor(ctx, provider) {
+  if (typeof provider !== 'string' || provider === '') return false
+  try {
+    const llm = ctx.get('llm')
+    const adapters = llm === null || llm === undefined ? null : llm.adapters
+    if (adapters === null || adapters === undefined || typeof adapters.get !== 'function') return false
+    const entry = adapters.get(provider)
+    const adapter = entry === null || entry === undefined ? null : entry.adapter
+    return adapter !== null && adapter !== undefined && typeof adapter.prepareExtensions === 'function'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The carrier shape for one deletion: an empty content list when this session's
+ * adapter provably drops it, one zero-width space otherwise (the safe shape for
+ * an adapter that would send `{ role: 'user', content: '' }` and get a 400).
+ *
+ * @param ctx - plugin context.
+ * @param events - the session's committed events.
+ * @returns true when the empty carrier is safe for this session.
+ */
+export function silentCarrierFor(ctx, events) {
+  if (adapterDropsEmptyUserContentFor(ctx, providerOf(events))) return true
+  // The load-time proof covers a pi-ai host with the local skip patch.
+  return SILENT_CARRIER
+}
 
 class HttpError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, details) {
     super(message)
     this.name = 'HttpError'
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
@@ -146,7 +319,7 @@ async function flushSession(ctx, session) {
   return { flushed: false, flushError: errors.join(' | ') }
 }
 
-// --- 真删除：物理擦除会话日志中被删事件的内容 ---
+// --- 真删除：物理擦除会话日志中被删事件的内容（fork 独有子系统，上游 0.2.8 无此代码） ---
 /* 要擦的文本键 —— 与 dsh-adapter-compat/purge.js 的 TEXT_KEYS 同一份清单（三插件同步规矩）。 */
 const TEXT_KEYS = new Set(['text', 'texts', 'delta', 'deltas', 'reasoning', 'reasoning_content', 'reasoningContent', 'thinking'])
 /* 占位正文：与 adapter-compat/purge.js、slim.js 的 [内容已清除] 统一（三插件同步规矩）。 */
@@ -168,6 +341,43 @@ function scrubDeep(node, depth = 0) {
     if (value && typeof value === 'object') scrubDeep(value, depth + 1)
   }
   return node
+}
+
+/* 非 surface 但会在 UI 上渲染成可见残余行的事件类型：物理擦除其内容 */
+const RESIDUE_TYPES = new Set(['assistant/attempt', 'llm/retry', 'llm/retry-started'])
+
+/**
+ * 计算一个删除窗口的「残余行」seq（fork 补丁）。
+ * replace 只遮蔽 surface 节点；窗口内的非 surface 事件（assistant/attempt、
+ * llm/retry*、tool/call、turn/end 等）不会被遮蔽，UI 会把它们渲染成残余行
+ * （红字错误、重试提示、思考尝试）。返回值：
+ *   - extras：计入隐藏台账的全部残余 seq（立即隐藏 + 重载后 hiddenEntriesOfFold 重建）；
+ *   - residues：其中 RESIDUE_TYPES 子集，purge 阶段物理擦除。
+ * @param events - 删除前的事件快照（stop-first 之后重读的那份）。
+ * @param plan - planRange/planBatch 产物（shadowed 为连续窗口）。
+ */
+function computeWindowExtras(events, plan) {
+  const windowLo = Math.min(...plan.shadowed)
+  const windowHi = Math.max(...plan.shadowed)
+  const shadowedSet = new Set(plan.shadowed)
+  const extras = new Set()
+  const residues = new Set()
+  const planTurn = (() => {
+    const first = events.find((e) => e.seq === plan.shadowed[0])
+    const t = first?.data?.turn
+    return typeof t === 'number' ? t : undefined
+  })()
+  for (const ev of events) {
+    if (ev.seq < windowLo) continue
+    if (shadowedSet.has(ev.seq) || isSurfaceEvent(ev)) continue
+    const inWindow = ev.seq <= windowHi
+    const inTurn = (plan.mode === 'reply' || plan.mode === 'step') &&
+      planTurn !== undefined && ev.data && ev.data.turn === planTurn
+    if (!inWindow && !inTurn) continue
+    extras.add(ev.seq)
+    if (RESIDUE_TYPES.has(ev.type)) residues.add(ev.seq)
+  }
+  return { extras: [...extras], residues: [...residues] }
 }
 
 export function redactEventPayload(event) {
@@ -303,8 +513,15 @@ async function locateSessionFile(persistence, sessionId) {
   return undefined
 }
 
-async function purgeDeletedEvents(ctx, sessionId, shadowedSeqs, replacementSeq) {
-  const removeSet = new Set([...shadowedSeqs, replacementSeq])
+/**
+ * 物理擦除被删事件：活体 log 原地 redact + 磁盘 zstd 帧级重写 + projcache 清理。
+ * removeSet 必须含 replacementSeq（载体正文也要无痕）。
+ * @returns `{ redacted, diskRewritten, erased?, eventsVerified?, why? }`。
+ * @throws 磁盘段任何失败都抛出——由调用方进响应体 + console.error，绝不静默
+ *   （2026-10-11 事故：失败被吞成 diskRewritten:false，「真删除」悄悄退化成「只留墓碑」）。
+ */
+async function purgeDeletedEvents(ctx, sessionId, removeSeqs) {
+  const removeSet = new Set(removeSeqs)
   const redacted = []
   try {
     const live = findLiveSession(ctx, sessionId)
@@ -318,9 +535,7 @@ async function purgeDeletedEvents(ctx, sessionId, shadowedSeqs, replacementSeq) 
       live.eventsSnapshot = undefined
     }
   } catch {}
-  /* 磁盘段：失败必须抛出。
-     原实现把失败吞成 diskRewritten:false、调用方再 catch 一次 ——
-     于是「真删除」悄悄退化成「只留墓碑」，正文原样留在文件里（2026-10-11 事故）。 */
+  /* 磁盘段：失败必须抛出。 */
   const persistence = ctx.get('sessionPersistence')
   const filePath = await locateSessionFile(persistence, sessionId)
   if (!filePath) throw new Error(`purge: cannot locate session file for ${sessionId}`)
@@ -367,131 +582,348 @@ async function purgeDeletedEvents(ctx, sessionId, shadowedSeqs, replacementSeq) 
 
 // --- operations --------------------------------------------------------------
 
+// Turns opened purely as deletion bookkeeping: each carries one empty carrier
+// system message and no real content. The host still renders a process row
+// ("用时 N 秒") for them, so the browser half needs their numbers to hide them.
+function markerTurnsOf(events) {
+  const turns = new Set()
+  for (const event of events) {
+    if (event.type !== 'system/message') continue
+    const data = event.data || {}
+    const source = (data.message && data.message.source) || {}
+    if (source.kind !== 'system-prompt' || source.plugin !== PLUGIN_ID) continue
+    if (typeof data.turn === 'number') turns.add(data.turn)
+  }
+  return [...turns].sort((a, b) => a - b)
+}
+
+
+/**
+ * 表面事件里「消息 id → seq」的映射。
+ *
+ * 浏览器半部的 snapshot 按 flow-key 索引节点；某些行（刚发出、未进入请求的消息）
+ * 宿主会渲染、却可能还不在 snapshot 里。这些行上的官方「复制」照常出现，我们的
+ * 删除按钮却查不到节点。把 id→seq 一起下发，客户端就能按行 key 里的 id 反查，
+ * 让「官方的有我们也有」成立。
+ *
+ * @param {object[]} events - 事件。
+ * @param {number[]} surface - 当前表面 seq。
+ * @returns {Record<string, number>} id → seq。
+ */
+function idSeqMap(events, surface) {
+  const live = new Set(surface)
+  const out = {}
+  for (const event of events) {
+    if (!live.has(event.seq)) continue
+    const data = event.data ?? {}
+    const id = data.id ?? data.message?.id ?? data.callId ?? data.message?.toolCallId
+    if (typeof id === 'string' && id !== '') out[id] = event.seq
+    // 前端的 flow-key 有时带的是发送时的 rpcId，而不是消息 id。
+    const rpcId = data.source?.rpcId ?? data.message?.source?.rpcId
+    if (typeof rpcId === 'string' && rpcId !== '') out[rpcId] = event.seq
+  }
+  return out
+}
+
 async function stateOf(ctx, sessionId) {
   const events = await readEvents(ctx, sessionId)
-  if (!events) throw new HttpError(404, 'session-not-found', 'no session log for this id')
+  if (!events) {
+    // A named session with nothing in it yet is an EMPTY session, not a failed
+    // one: no row offers a delete, and the next refresh picks the log up once it
+    // exists. Answering 404 here is what the panel printed as
+    // "状态加载失败，稍后重试。".
+    return {
+      hidden: [],
+      surface: [],
+      replyTurns: [],
+      turnSeqs: [],
+      edits: [],
+      markerTurns: [],
+      live: false,
+      busy: false,
+      lastSeq: -1,
+    }
+  }
   const folded = foldSurface(events)
+  // The live surface is what a delete will actually be validated against, so
+  // expose exactly that when the session is open.
+  const surfaceNodes = surfaceOf(ctx, sessionId, events)
   return {
     hidden: hiddenEntriesOfFold(folded, events),
     // The current surface lets the browser half tell a row that still has
     // context content from one whose content a compaction already removed;
     // `replyTurns` narrows that to turns with an actually deletable reply.
-    surface: folded.nodes,
-    replyTurns: deletableReplyTurns(events, folded.nodes),
+    surface: surfaceNodes,
+    replyTurns: deletableReplyTurns(events, surfaceNodes),
+    // Rows that may offer the turn-delete action. The list is produced by the
+    // SAME planner check the route uses (see turnableSeqs), so a row never
+    // advertises a turn delete the host would refuse.
+    turnSeqs: turnableSeqs(events, surfaceNodes),
+    // 行 key 里的消息 id → seq：snapshot 缺节点时客户端靠它兜底。
+    ids: idSeqMap(events, surfaceNodes),
+    // In-place rewrites by other producers (dsh-edit-turn): the transcript row
+    // stays anchored to the original seq while the context holds the
+    // replacement, so the browser half needs the chain to keep the row's
+    // action and to address the live node.
+    edits: contentEditPairs(folded, events),
+    // Bookkeeping turns a deletion opened (they must not show as empty
+    // process rows in the transcript).
+    markerTurns: markerTurnsOf(events),
     live: Boolean(findLiveSession(ctx, sessionId)),
     busy: isBusy(events),
     lastSeq: events.length > 0 ? events[events.length - 1].seq : -1,
   }
 }
 
+// The user pressed delete while a turn was still generating: stopping that turn
+// is part of the click. The official entry is the session controller's `cancel`
+// (it resolves the live Agent and calls `agent.cancel({ kind: 'user' },
+// { keepInbox: true })`), so queued prompts survive and only the running turn is
+// aborted. `cancel` needs the session ATTACHED, which `resolveSession` above
+// already ensured. A compaction bracket has no stop semantics: it keeps the old
+// busy refusal.
+async function stopActiveTurn(ctx, sessionId, events) {
+  if (openTurn(events) === null) {
+    throw new HttpError(409, 'busy', 'the session is compacting; wait for it to finish')
+  }
+  const controller = ctx.get('sessionController')
+  if (!controller || typeof controller.cancel !== 'function') {
+    // 环境不支持停止（内核没有 sessionController.cancel）：这不是「任务还在跑」，
+    // 报 busy 会把人引到错误的排查方向。
+    throw new HttpError(409, 'stop-failed', 'the running turn cannot be stopped here: sessionController.cancel is unavailable')
+  }
+  let acknowledged = false
+  let lastError = null
+  // The controller keys agents by one spelling of the id; try both, exactly like
+  // every other lookup in this file.
+  for (const variant of idVariants(sessionId)) {
+    try {
+      await controller.cancel({ sessionId: variant })
+      acknowledged = true
+      break
+    } catch (error) {
+      lastError = error
+    }
+  }
+  if (!acknowledged) {
+    // 停止请求被拒可能是内核 API 变了，也可能真的在忙：一律按 stop-failed 上报，
+    // 附带原始原因，不再包装成「任务正在运行」。
+    throw new HttpError(409, 'stop-failed', `the stop request was refused: ${String((lastError && lastError.message) || lastError)}`)
+  }
+  const deadline = Date.now() + stopWait.timeoutMs
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, stopWait.pollMs))
+    const current = await readEvents(ctx, sessionId)
+    if (current && !isBusy(current)) return
+    if (Date.now() >= deadline) {
+      throw new HttpError(409, 'stop-timeout', 'the running turn did not stop in time')
+    }
+  }
+}
+
 async function deleteTarget(ctx, sessionId, body) {
+  // Two shapes: one target (`mode` + address) or a multi-select batch
+  // (`targets`). Both end in the SAME append path - a batch is just several
+  // disjoint range replaces landed back to back.
+  const batch = Array.isArray(body.targets)
+  if (batch && body.targets.length === 0) throw new HttpError(400, 'invalid', 'targets must not be empty')
   const mode = typeof body.mode === 'string' ? body.mode : ''
-  if (!MODES.has(mode)) throw new HttpError(400, 'invalid', 'mode must be message, step or reply')
+  if (!batch && !MODES.has(mode)) throw new HttpError(400, 'invalid', 'mode must be message, step, reply or turn')
   const session = await resolveSession(ctx, sessionId)
   if (!session || typeof session.append !== 'function') {
     throw new HttpError(409, 'session-not-active', 'the session is not open in DSH')
   }
-  const events = await readEvents(ctx, sessionId)
+  let events = await readEvents(ctx, sessionId)
   if (!events) throw new HttpError(404, 'session-not-found', 'no session log for this id')
-  // Busy check removed: allow deletion even when turn is open (truncated replies)
+  if (isBusy(events)) {
+    // A running turn is stopped first (the dialog says so), then the delete
+    // proceeds against the post-stop log.
+    await stopActiveTurn(ctx, sessionId, events)
+    events = await readEvents(ctx, sessionId)
+    if (!events) throw new HttpError(404, 'session-not-found', 'no session log for this id')
+    if (isBusy(events)) throw new HttpError(409, 'busy', 'the session is still working')
+  }
 
   const surfaceNodes = surfaceOf(ctx, sessionId, events)
-  let plan
+  let plans
   try {
-    plan = planRange(events, surfaceNodes, {
-      mode,
-      seq: typeof body.seq === 'number' ? body.seq : undefined,
-      messageId: typeof body.messageId === 'string' ? body.messageId : undefined,
-      turn: typeof body.turn === 'number' ? body.turn : undefined,
-    })
+    plans = batch
+      ? planBatch(events, surfaceNodes, body.targets)
+      : [
+          planRange(events, surfaceNodes, {
+            mode,
+            seq: typeof body.seq === 'number' ? body.seq : undefined,
+            messageId: typeof body.messageId === 'string' ? body.messageId : undefined,
+            turn: typeof body.turn === 'number' ? body.turn : undefined,
+          }),
+        ]
   } catch (error) {
     if (error instanceof PlanError) {
-      const status = error.code === 'not-deletable' ? 400 : 409
+      const status = error.code === 'not-deletable' || error.code === 'invalid' ? 400 : 409
       throw new HttpError(status, error.code, error.message)
     }
     throw error
   }
 
+  // The window may also cover nodes that belong to no part of the target (a
+  // foreign injected row, say). Deleting them is not refused - it is a decision
+  // the user must make explicitly: without `force` the route reports how many
+  // there are, and the client turns that into a second, forced confirmation.
+  const foreignCount = plans.reduce((sum, plan) => sum + plan.foreign.length, 0)
+  if (foreignCount > 0 && body.force !== true) {
+    throw new HttpError(409, 'range-not-clean', `the window would also remove ${foreignCount} unrelated node(s)`, { foreign: foreignCount })
+  }
+
   // The live surface is the append authority; a node that vanished between the
-  // read and this check means another writer landed first.
-  for (const seq of plan.shadowed) {
-    if (!surfaceNodes.includes(seq)) throw new HttpError(409, 'stale', 'the session changed, retry')
+  // read and this check means another writer landed first. Every window is
+  // checked before the first append, so a batch can never land half of itself.
+  for (const plan of plans) {
+    for (const seq of plan.shadowed) {
+      if (!surfaceNodes.includes(seq)) throw new HttpError(409, 'stale', 'the session changed, retry')
+    }
   }
 
-  // 残余行：replace 只遮蔽 surface 节点，窗口内的非 surface 事件
-  // （assistant/attempt、llm/retry*、tool/call、turn/end 等）不会被遮蔽，
-  // UI 会把它们渲染成残余行（红字错误、重试提示、思考尝试）。
-  // 这里把它们计入隐藏台账（立即隐藏 + 重载后由 hiddenEntriesOfFold 重建），
-  // 其中 RESIDUE_TYPES 还会在 purge 阶段被物理擦除。
-  const windowLo = Math.min(...plan.shadowed)
-  const windowHi = Math.max(...plan.shadowed)
-  const shadowedSet = new Set(plan.shadowed)
-  const windowExtras = new Set()
-  const residueSeqs = new Set()
-  const planTurn = (() => {
-    const first = events.find((e) => e.seq === plan.shadowed[0])
-    const t = first?.data?.turn
-    return typeof t === 'number' ? t : undefined
-  })()
-  for (const ev of events) {
-    if (ev.seq < windowLo) continue
-    if (shadowedSet.has(ev.seq) || isSurfaceEvent(ev)) continue
-    const inWindow = ev.seq <= windowHi
-    const inTurn = (plan.mode === 'reply' || plan.mode === 'step') &&
-      planTurn !== undefined && ev.data && ev.data.turn === planTurn
-    if (!inWindow && !inTurn) continue
-    windowExtras.add(ev.seq)
-    if (RESIDUE_TYPES.has(ev.type)) residueSeqs.add(ev.seq)
+  // The carrier must be a turn-less `user/message`.
+  //
+  // Opening a synthetic turn+step to host a model-invisible empty
+  // `system/message` corrupts the log: the agent loop advances its turn counter
+  // only from the turns it opens itself, so its next real turn reuses the
+  // number this plugin burned (`turn/start does not open the expected turn` on
+  // the next cold read) and every turn-number-keyed client hiding then swallows
+  // the reused turn's rows. That failure was reproduced in production; do not
+  // reintroduce a synthetic turn here.
+  //
+  // What the carrier holds depends on the installed pi-ai adapter: when it
+  // drops empty user content (see {@link adapterDropsEmptyUserContent}) the
+  // carrier is an empty content list and never reaches any model; otherwise the
+  // safest accepted content is a single ZERO-WIDTH SPACE (a readable marker
+  // like "[deleted]" is quoted back by the model, and empty content is refused
+  // by gateways whose adapter predates that skip).
+  const replacements = []
+  const hidden = []
+  const landedShadowed = []
+  const landedResidues = []
+  const silent = silentCarrierFor(ctx, events)
+  // 标注（给日志读者用的“注释”，不是替换语义）：整轮删除才会让可见轮号与日志轮号
+  // 分叉，所以只有 `mode: 'turn'` 成为墓碑（tombstone）。`deleteIndex` 是这条记录的
+  // 序号，配合 `deletedTurn` 足以复原“可见轮 ↔ 日志轮”的映射：
+  //   可见轮(L) = L − #{ 已删日志轮 < L }
+  let deleteOrdinal = 0
+  for (const event of events) {
+    if (event?.data?.source?.kind === `plugin:${PLUGIN_ID}` && Number.isSafeInteger(event?.data?.source?.deletedTurn)) deleteOrdinal += 1
   }
-
-  let replacement
-  try {
-    // A replacement carrier must be a user/message: the official format
-    // validation pins system/message to an open step (so it cannot carry an
-    // out-of-band deletion) and forbids sourceEventSeqs on assistant/message
-    // (so it cannot cite the shadowed nodes). A compaction checkpoint is the
-    // same shape. The carrier text is a short marker rather than an empty
-    // array: strict gateways reject a user message with no content
-    // ("user message must have content"), while a marker keeps the deleted
-    // span's position legible without replaying what was removed.
-    replacement = session.append(
-      'user/message',
-      {
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: '[deleted]' }],
-        // v4 format: plugin wrappers are retired; the producer kind carries the id.
-        source: { kind: `plugin:${PLUGIN_ID}` },
-      },
-      {
-        surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },
-        sourceEventSeqs: plan.shadowed,
-      },
-    )
-  } catch (error) {
-    throw new HttpError(409, 'stale', `the surface refused the replacement: ${String((error && error.message) || error)}`)
+  // Ascending surface order, so each append is validated against a log the
+  // previous one already changed - the windows are disjoint, so a later
+  // window's anchors are untouched by an earlier append.
+  for (const plan of plans) {
+    // 一条载体一条注释；整轮删除才递增墓碑序号（同一批里的多轮删除必须各占一个号）。
+    const carrierSource = { kind: `plugin:${PLUGIN_ID}`, op: 'delete', turn: plan.turn }
+    if (plan.mode === 'turn') {
+      deleteOrdinal += 1
+      carrierSource.deletedTurn = plan.turn
+      carrierSource.deleteIndex = deleteOrdinal
+    }
+    let replacement
+    try {
+      replacement = session.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: silent ? [] : [{ type: 'text', text: '\u200b' }],
+          // v4 format: plugin wrappers are retired; the producer kind carries the id.
+          // `op` / `turn` 让任何读者一眼看出“谁、第几轮、删了什么”；整轮删除额外写
+          // `deletedTurn` + `deleteIndex`，它是可见轮号与日志轮号之间的唯一桥梁。
+          source: carrierSource,
+        },
+        {
+          surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },
+          sourceEventSeqs: plan.shadowed,
+        },
+      )
+    } catch (error) {
+      // A window refused after an earlier one already landed: report it as a
+      // partial batch instead of pretending nothing happened, so the client can
+      // re-read the log and show the truth. The landed windows are still
+      // deletions - purge their payloads too, best-effort (fork purge).
+      if (replacements.length > 0) {
+        await flushSession(ctx, session).catch(() => undefined)
+        try {
+          await purgeDeletedEvents(ctx, sessionId, [...landedShadowed, ...landedResidues, ...replacements])
+        } catch (purgeError) {
+          console.error(`[dsh-delete-turn] purge FAILED (partial, sessionId=${sessionId}): ${String((purgeError && purgeError.message) || purgeError)}`)
+        }
+        throw new HttpError(409, 'partial', `only ${replacements.length} of ${plans.length} window(s) landed: ${String((error && error.message) || error)}`, {
+          landed: replacements.length,
+          total: plans.length,
+        })
+      }
+      throw new HttpError(409, 'stale', `the surface refused the replacement: ${String((error && error.message) || error)}`)
+    }
+    replacements.push(replacement.seq)
+    // 残余行（fork 补丁）：窗口内非 surface 事件计入隐藏台账，RESIDUE_TYPES 进 purge 名单。
+    const { extras, residues } = computeWindowExtras(events, plan)
+    landedShadowed.push(...plan.shadowed)
+    landedResidues.push(...residues)
+    for (const seq of plan.shadowed) hidden.push({ seq, mode: plan.mode, replacement: replacement.seq })
+    for (const seq of extras) hidden.push({ seq, mode: plan.mode, replacement: replacement.seq })
   }
   const flush = await flushSession(ctx, session)
+
+  // 真删除 purge（fork 独有，上游 0.2.8 完全没有）：活体 log 原地 redact +
+  // 磁盘 zstd 帧级重写 + projcache 清理。载体正文一并无痕。
+  // 失败绝不静默：进响应体 + console.error（2026-10-11 事故教训）。
   let purged
   try {
-    purged = await purgeDeletedEvents(ctx, sessionId, [...plan.shadowed, ...residueSeqs], replacement.seq)
+    purged = await purgeDeletedEvents(ctx, sessionId, [...landedShadowed, ...landedResidues, ...replacements])
   } catch (error) {
-    // 绝不静默：purge 失败 = 正文仍留在文件里，「真删除」退化成「只留墓碑」。
-    // 必须同时进响应体和控制台（原实现 `catch { purged = {...} }` 把事故吞掉了）。
     const msg = String((error && error.message) || error)
     purged = { redacted: [], diskRewritten: false, error: msg }
-    console.error(`[dsh-delete-turn] purge FAILED (sessionId=${sessionId}, shadowed=${JSON.stringify([...plan.shadowed])}): ${msg}`)
+    console.error(`[dsh-delete-turn] purge FAILED (sessionId=${sessionId}, shadowed=${JSON.stringify(landedShadowed)}): ${msg}`)
   }
 
   return {
-    replacementSeq: replacement.seq,
+    replacementSeq: replacements[replacements.length - 1],
+    ...(replacements.length > 1 ? { replacements } : {}),
     ...flush,
     purged,
-    hidden: [
-      ...plan.shadowed.map((seq) => ({ seq, mode: plan.mode })),
-      ...[...windowExtras].map((seq) => ({ seq, mode: plan.mode })),
-    ],
+    hidden,
   }
+}
+
+
+// --- queue (unsent messages) -------------------------------------------------
+
+/**
+ * 撤回一条「还没落盘」的排队消息。
+ *
+ * 这类消息只在宿主的输入队列里（`agent/inbox/spliced`），日志里没有
+ * `user/message`，所以按轮次删除的路径碰不到它们。宿主的 sessionController 有
+ * `updateQueue({ sessionId, itemId, action: { kind: 'remove' } })`，这里用它。
+ *
+ * @param {object} ctx - cordis 上下文。
+ * @param {string} sessionId - 会话 id。
+ * @param {string} key - 行的 flow key（里面带消息 id / rpcId）。
+ * @returns {Promise<{ itemId: string }>} 被撤回的队列项 id。
+ */
+async function recallQueueItem(ctx, sessionId, key) {
+  const controller = ctx.get('sessionController')
+  if (!controller || typeof controller.updateQueue !== 'function') {
+    throw new HttpError(409, 'unsupported', 'sessionController.updateQueue is unavailable')
+  }
+  const ids = String(key ?? '').match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []
+  if (ids.length === 0) throw new HttpError(400, 'invalid', 'the row key names no message id')
+  let lastError
+  for (const itemId of ids) {
+    try {
+      const result = await controller.updateQueue({ sessionId, itemId, action: { kind: 'remove' } })
+      if (result === undefined || result.ok !== false) return { itemId }
+      lastError = result.error
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw new HttpError(404, 'not-queued', `no queued message matches this row: ${String(lastError && lastError.message ? lastError.message : lastError ?? '')}`)
 }
 
 // --- http --------------------------------------------------------------------
@@ -511,6 +943,8 @@ function sendJson(res, status, body) {
   const payload = JSON.stringify(body)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
+    // fork 修复（mobile gzip 事故）：写死 content-length 会在宿主 gzip 中间层
+    // 二次改写响应头时抛 ERR_HTTP_HEADERS_SENT。不写 length，禁中间层转码即可。
     'cache-control': 'no-transform',
   })
   res.end(payload)
@@ -592,7 +1026,8 @@ export function apply(ctx) {
           } catch (error) {
             const status = error instanceof HttpError ? error.status : 500
             const code = error instanceof HttpError ? error.code : 'internal'
-            sendJson(res, status, { ok: false, code, error: String((error && error.message) || error) })
+            const details = error instanceof HttpError && error.details !== undefined ? { details: error.details } : {}
+            sendJson(res, status, { ok: false, code, error: String((error && error.message) || error), ...details })
           }
         },
       }),
@@ -618,7 +1053,40 @@ export function apply(ctx) {
           }
           try {
             const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
+            // Every mode - including the whole-turn delete - is one range
+            // replace, so one planner and one append path serve them all.
             const result = await deleteTarget(ctx, sessionId, body)
+            sendJson(res, 200, { ok: true, ...result })
+          } catch (error) {
+            const status = error instanceof HttpError ? error.status : 500
+            const code = error instanceof HttpError ? error.code : 'internal'
+            const details = error instanceof HttpError && error.details !== undefined ? { details: error.details } : {}
+            sendJson(res, status, { ok: false, code, error: String((error && error.message) || error), ...details })
+          }
+        },
+      }),
+    )
+    fiber.effect(() =>
+      webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/queue-remove`,
+        handler: async (req, res) => {
+          if (!guard(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' })
+            return
+          }
+          let body = {}
+          try {
+            const raw = await readBody(req)
+            if (raw) body = JSON.parse(raw)
+          } catch {
+            sendJson(res, 400, { ok: false, code: 'invalid', error: 'malformed JSON body' })
+            return
+          }
+          try {
+            const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
+            const result = await recallQueueItem(ctx, sessionId, body.key)
             sendJson(res, 200, { ok: true, ...result })
           } catch (error) {
             const status = error instanceof HttpError ? error.status : 500
@@ -628,6 +1096,7 @@ export function apply(ctx) {
         },
       }),
     )
+
   }
 
   const webServer = ctx.get('webServer')
