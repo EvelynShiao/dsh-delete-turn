@@ -487,19 +487,44 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * 撤回一条还没落盘的排队消息（宿主的输入队列）。
+       * 撤回一条还没落盘的排队/插队消息（宿主 pending steering 气泡）。
        *
-       * @param {string} key - 行的 flow key。
+       * 气泡不带 id，撤回目标用宿主的队列清单（GET /queue，即 agent inbox
+       * 的 nextTurn/nextStep）按文本对上；对不上说明消息已经落盘转正（气泡
+       * 即将消失）或根本不是排队条目——抛错让按钮走自愈消失。
+       *
+       * @param {string} text - 气泡文本。
        * @returns {Promise<void>} 撤回完成。
        */
-      async recallQueue(key) {
-        const response = await fetch(`${ROUTE_PREFIX}/queue-remove`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId: this.sessionId, key }),
-        })
+      async recallPending(text) {
+        const response = await fetch(`${ROUTE_PREFIX}/queue?sessionId=${encodeURIComponent(this.sessionId)}`, { headers: { accept: 'application/json' } })
         const data = await response.json().catch(() => ({}))
         if (!response.ok || !data.ok) throw new Error(data && data.error ? String(data.error) : `HTTP ${response.status}`)
+        const norm = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+        const needle = norm(text)
+        const items = Array.isArray(data.queue) ? data.queue : []
+        let match
+        if (needle !== '') {
+          match = items.find((item) => norm(item && item.text) === needle)
+          if (match === undefined) {
+            match = items.find((item) => {
+              const hay = norm(item && item.text)
+              return hay !== '' && (hay.startsWith(needle) || needle.startsWith(hay))
+            })
+          }
+        }
+        if (match === undefined) {
+          const error = new Error('no queued message matches this bubble')
+          error.code = 'not-queued'
+          throw error
+        }
+        const removal = await fetch(`${ROUTE_PREFIX}/queue-remove`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: this.sessionId, itemId: match.itemId }),
+        })
+        const result = await removal.json().catch(() => ({}))
+        if (!removal.ok || !result.ok) throw new Error(result && result.error ? String(result.error) : `HTTP ${removal.status}`)
       }
 
       // Entering/leaving multi-select. Leaving drops the selection, so a later
@@ -1325,13 +1350,12 @@ window.__ModuleLoader__.load({
           if (userish) node = nodeFromKey(key, view)
         }
         if (!node) {
-          const flowKindName = row.getAttribute('data-chat-flow-kind')
-          const pendingUserish = flowKindName === null || flowKindName === '' || USERISH_FLOW_KINDS.has(flowKindName)
-          if (pendingUserish) {
-            debugSkip(key, row, 'queued')
-            injectQueueAction(row, key, controller)
-            continue
-          }
+          // 「快照缺节点 + user-ish」曾经被当作排队条目注入撤回按钮——那是
+          // 误报工厂：真正的排队/插队条目是宿主画的 pending steering 气泡，
+          // 不带 data-chat-flow-key，根本进不了这个按 flow-key 扫描的循环；
+          // 能走到这里的行（思考链内部合成行、落盘前后窗口里的行、spliced
+          // 历史行）点击 queue-remove 必然 404，按钮只会僵尸化。撤回入口已
+          // 移到本函数末尾的气泡扫描（data-pending-steering）。
           debugSkip(key, row, 'no-node')
           // Process group rows carry a composite key ("["process", memberKey,
           // part]") and wrap ordinary member nodes. Hide the group together
@@ -1389,6 +1413,19 @@ window.__ModuleLoader__.load({
         if (!allowed) removeThinkAction(think)
         else injectThinkAction(think, { mode: 'step', seq, label: 'step' }, controller, t)
       }
+      // 排队/插队条目：宿主把它们画成 pending steering 气泡——带
+      // data-pending-steering、没有 data-chat-flow-key，上面的 flow-key 扫描
+      // 碰不到它们（这正是「真正的插队消息没有删除按钮」的原因）。撤回目标
+      // 在点击时用 /queue 队列清单按文本匹配；对不上就不注入/自愈移除——
+      // 宁可没有按钮，不要僵尸按钮。
+      try {
+        for (const bubble of document.querySelectorAll('[data-pending-steering]')) {
+          if (!(bubble instanceof HTMLElement)) continue
+          injectQueueAction(bubble, controller)
+        }
+      } catch {
+        // 气泡扫描失败不拖累主扫描。
+      }
       // The state snapshot only covers events up to `surfaceThrough`; once the
       // transcript shows newer ones (a message just sent/streamed in this
       // session), refresh it so the ledger and the gates stay current.
@@ -1397,16 +1434,18 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 给「宿主画了、日志里还没有」的行注入撤回入口。
+     * 给宿主的排队/插队气泡（pending steering 气泡）注入撤回入口。
      *
-     * 这类行是输入队列里的待发消息：有官方复制，没有 seq。删除它们要调宿主的
-     * 队列接口，而不是写日志。
+     * 气泡没有 seq，撤回走宿主的队列接口（recallPending，点击时按文本对上
+     * inbox 条目），而不是写日志。按钮锚定官方 actions 区（复制按钮并排）。
      *
-     * @param {Element} row - 行元素。
-     * @param {string} key - flow key（含消息 id）。
+     * @param {Element} row - 气泡元素（带 data-pending-steering）。
      * @param {object} controller - 控制器。
      */
-    function injectQueueAction(row, key, controller) {
+    function injectQueueAction(row, controller) {
+      // 失败自愈的墓碑：点过且确认不是（或已不再是）可撤回条目的气泡，
+      // 不再注入第二次——僵尸按钮就是这么来的。
+      if (row.dataset.dshdtQueueGone === '1') return
       let host = row.querySelector('.dshdt-queue-host')
       if (host === null) {
         host = document.createElement('span')
@@ -1420,18 +1459,22 @@ window.__ModuleLoader__.load({
         if (typeof button.addEventListener === 'function') button.addEventListener('click', (event) => {
           event.preventDefault()
           event.stopPropagation()
-          void controller.recallQueue(key).then(
+          void controller.recallPending(row.innerText ?? '').then(
             () => {
+              // 撤回成功：宿主会把气泡从输入队列撤下，这里只收掉自己的按钮。
               host.remove()
-              row.style.display = 'none'
             },
             () => {
-              button.title = '撤回失败：这条消息可能已经开始发送'
+              // 撤回失败 = 这条消息不在队列里（已落盘转正或误报）：标记后
+              // 自愈移除，重扫也不再注入——绝不留僵尸按钮。
+              row.dataset.dshdtQueueGone = '1'
+              host.remove()
             },
           )
         })
         host.appendChild(button)
-        row.appendChild(host)
+        const anchor = row.querySelector('[class*="_actions"]')
+        ;(anchor instanceof HTMLElement ? anchor : row).appendChild(host)
       }
     }
 

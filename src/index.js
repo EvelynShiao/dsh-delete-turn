@@ -3,6 +3,7 @@
 // Two loopback-only JSON routes:
 //
 //   GET  /dsh-delete-turn/state?sessionId=<id>
+//   GET  /dsh-delete-turn/queue?sessionId=<id>     (agent inbox: pending turns + steering)
 //   POST /dsh-delete-turn/delete   { sessionId, mode, seq?, messageId?, turn? }
 //                                  { sessionId, targets: [{ mode, seq?, turn? }] }
 //
@@ -895,35 +896,81 @@ async function deleteTarget(ctx, sessionId, body) {
 // --- queue (unsent messages) -------------------------------------------------
 
 /**
- * 撤回一条「还没落盘」的排队消息。
+ * 撤回一条「还没落盘」的排队/插队消息。
  *
- * 这类消息只在宿主的输入队列里（`agent/inbox/spliced`），日志里没有
- * `user/message`，所以按轮次删除的路径碰不到它们。宿主的 sessionController 有
- * `updateQueue({ sessionId, itemId, action: { kind: 'remove' } })`，这里用它。
+ * 这类消息只在宿主的输入队列里（agent inbox 的 nextTurn/nextStep），日志里
+ * 没有 `user/message`，所以按轮次删除的路径碰不到它们。客户端从 GET /queue
+ * 拿到权威 itemId 后带上来，这里按 id 调 sessionController 的
+ * `updateQueue({ sessionId, itemId, action: { kind: 'remove' } })`。
  *
  * @param {object} ctx - cordis 上下文。
  * @param {string} sessionId - 会话 id。
- * @param {string} key - 行的 flow key（里面带消息 id / rpcId）。
+ * @param {string} itemId - 队列项 id（agent inbox 消息 id）。
  * @returns {Promise<{ itemId: string }>} 被撤回的队列项 id。
  */
-async function recallQueueItem(ctx, sessionId, key) {
+async function recallQueueItem(ctx, sessionId, itemId) {
+  if (typeof itemId !== 'string' || itemId === '') {
+    throw new HttpError(400, 'invalid', 'itemId required')
+  }
   const controller = ctx.get('sessionController')
   if (!controller || typeof controller.updateQueue !== 'function') {
     throw new HttpError(409, 'unsupported', 'sessionController.updateQueue is unavailable')
   }
-  const ids = String(key ?? '').match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []
-  if (ids.length === 0) throw new HttpError(400, 'invalid', 'the row key names no message id')
   let lastError
-  for (const itemId of ids) {
-    try {
-      const result = await controller.updateQueue({ sessionId, itemId, action: { kind: 'remove' } })
-      if (result === undefined || result.ok !== false) return { itemId }
-      lastError = result.error
-    } catch (error) {
-      lastError = error
-    }
+  try {
+    const result = await controller.updateQueue({ sessionId, itemId, action: { kind: 'remove' } })
+    if (result === undefined || result.ok !== false) return { itemId }
+    lastError = result.error
+  } catch (error) {
+    lastError = error
   }
   throw new HttpError(404, 'not-queued', `no queued message matches this row: ${String(lastError && lastError.message ? lastError.message : lastError ?? '')}`)
+}
+
+/**
+ * 读一个会话的输入队列（agent inbox 的 nextTurn/nextStep）。
+ *
+ * 排队/插队条目只存在于 live Agent 的 inbox 里；冷会话没有（也不会有
+ * pending 气泡），直接返回空表，避免 resolveAgent 把冷会话白白拉起来。
+ *
+ * @param {object} ctx - cordis 上下文。
+ * @param {string} sessionId - 会话 id。
+ * @returns {Promise<Array<{ itemId: string, target: string, text: string }>>}
+ */
+async function queueItemsOf(ctx, sessionId) {
+  if (!findLiveSession(ctx, sessionId)) return []
+  const controller = ctx.get('sessionController')
+  if (!controller || typeof controller.resolveAgent !== 'function') return []
+  let agent
+  try {
+    const result = await controller.resolveAgent(sessionId)
+    agent = result && result.agent
+  } catch {
+    return []
+  }
+  const inbox = agent && agent.inbox
+  if (!inbox) return []
+  const items = []
+  const collect = (list, target) => {
+    if (!Array.isArray(list)) return
+    for (const message of list) {
+      if (!message || typeof message.id !== 'string' || message.id === '') continue
+      items.push({ itemId: message.id, target, text: messageTextOf(message) })
+    }
+  }
+  collect(inbox.nextTurn, 'nextTurn')
+  collect(inbox.nextStep, 'nextStep')
+  return items
+}
+
+/** The plain-text projection of one queued user message (text blocks only). */
+function messageTextOf(message) {
+  const blocks = Array.isArray(message.content) ? message.content : []
+  return blocks
+    .map((block) => (block && block.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+    .filter((text) => text !== '')
+    .join('\n')
+    .trim()
 }
 
 // --- http --------------------------------------------------------------------
@@ -1036,6 +1083,28 @@ export function apply(ctx) {
     fiber.effect(() =>
       webServer.register({
         kind: 'exact',
+        path: `${ROUTE_PREFIX}/queue`,
+        handler: async (req, res) => {
+          if (!guard(req, res)) return
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' })
+            return
+          }
+          try {
+            const sessionId = requireSessionId(sessionIdFromQuery(req.url))
+            sendJson(res, 200, { ok: true, queue: await queueItemsOf(ctx, sessionId) })
+          } catch (error) {
+            const status = error instanceof HttpError ? error.status : 500
+            const code = error instanceof HttpError ? error.code : 'internal'
+            sendJson(res, status, { ok: false, code, error: String((error && error.message) || error) })
+          }
+        },
+      }),
+    )
+
+    fiber.effect(() =>
+      webServer.register({
+        kind: 'exact',
         path: `${ROUTE_PREFIX}/delete`,
         handler: async (req, res) => {
           if (!guard(req, res)) return
@@ -1086,7 +1155,7 @@ export function apply(ctx) {
           }
           try {
             const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
-            const result = await recallQueueItem(ctx, sessionId, body.key)
+            const result = await recallQueueItem(ctx, sessionId, typeof body.itemId === 'string' ? body.itemId : '')
             sendJson(res, 200, { ok: true, ...result })
           } catch (error) {
             const status = error instanceof HttpError ? error.status : 500
