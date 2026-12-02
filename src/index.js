@@ -33,7 +33,11 @@
 // `sessionController` are resolved through the cordis context at call time, so
 // the plugin loads on any profile and degrades to a clear HTTP failure when a
 // service is absent.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { planDurableSelection } from './durable-selection.js'
+import { physicalFailure } from './physical-failure.js'
+
+const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
 import { readFileSync } from 'node:fs'
 import { readFile, writeFile, rm, rename } from 'node:fs/promises'
 import { readdirSync, existsSync } from 'node:fs'
@@ -626,8 +630,20 @@ function idSeqMap(events, surface) {
   return out
 }
 
+function captureLiveState(ctx, sessionId) {
+  const session = findLiveSession(ctx, sessionId)
+  const events = eventsFromLive(session)
+  const nodes = session?.surface?.nodes
+  return events && Array.isArray(nodes) ? { events, nodes: [...nodes] } : null
+}
+
 async function stateOf(ctx, sessionId) {
-  const events = await readEvents(ctx, sessionId)
+  // Use the same synchronous raw event/surface pair as the exact writer.
+  // If a cold query yielded while the session became live, recapture both.
+  let live = captureLiveState(ctx, sessionId)
+  const queried = live ? null : await readEvents(ctx, sessionId)
+  live ??= captureLiveState(ctx, sessionId)
+  const events = live?.events ?? queried
   if (!events) {
     // A named session with nothing in it yet is an EMPTY session, not a failed
     // one: no row offers a delete, and the next refresh picks the log up once it
@@ -646,15 +662,14 @@ async function stateOf(ctx, sessionId) {
     }
   }
   const folded = foldSurface(events)
-  // The live surface is what a delete will actually be validated against, so
-  // expose exactly that when the session is open.
-  const surfaceNodes = surfaceOf(ctx, sessionId, events)
+  const surfaceNodes = live?.nodes ?? folded.nodes
   return {
     hidden: hiddenEntriesOfFold(folded, events),
     // The current surface lets the browser half tell a row that still has
     // context content from one whose content a compaction already removed;
     // `replyTurns` narrows that to turns with an actually deletable reply.
     surface: surfaceNodes,
+    physicalRevision: physicalRevision(events, surfaceNodes),
     replyTurns: deletableReplyTurns(events, surfaceNodes),
     // Rows that may offer the turn-delete action. The list is produced by the
     // SAME planner check the route uses (see turnableSeqs), so a row never
@@ -1105,7 +1120,7 @@ export function apply(ctx) {
     fiber.effect(() =>
       webServer.register({
         kind: 'exact',
-        path: `${ROUTE_PREFIX}/delete`,
+        path: `${ROUTE_PREFIX}/delete-physical`,
         handler: async (req, res) => {
           if (!guard(req, res)) return
           if (req.method !== 'POST') {
@@ -1121,16 +1136,32 @@ export function apply(ctx) {
             return
           }
           try {
+            if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid', 'expected a JSON object', { reason: 'invalid-request' })
             const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
-            // Every mode - including the whole-turn delete - is one range
-            // replace, so one planner and one append path serve them all.
-            const result = await deleteTarget(ctx, sessionId, body)
-            sendJson(res, 200, { ok: true, ...result })
+            const excision = ctx.get('sessionPhysicalExcision')
+            // The physical writer lives in dsh-session-kit; its absence means
+            // that plugin is disabled, failed to load, or an older build.
+            if (excision?.version !== 1 || typeof excision.exact !== 'function') throw new HttpError(409, 'physical-unavailable', 'physical excision service unavailable', { reason: 'service-unavailable', missing: 'dsh-session-kit' })
+            if (typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) throw new HttpError(409, 'stale', 'missing exact history revision', { reason: 'missing-revision' })
+            const physical = await excision.exact(sessionId, (events, nodes) => {
+              if (body.revision !== physicalRevision(events, nodes)) throw new HttpError(409, 'stale', 'the session changed before deletion', { reason: 'session-changed' })
+              return planDurableSelection(events, nodes, body)
+            })
+            if (physical?.ok !== true) {
+              const { code, details } = physicalFailure(physical)
+              sendJson(res, 409, { ok: false, code, error: code, details })
+              return
+            }
+            const removedRows = physical.stats?.removedRows
+            const stats = Number.isSafeInteger(removedRows) && removedRows >= 0 ? { stats: { removedRows } } : {}
+            sendJson(res, 200, { ok: true, physical: { ok: true, ...stats } })
           } catch (error) {
-            const status = error instanceof HttpError ? error.status : 500
-            const code = error instanceof HttpError ? error.code : 'internal'
-            const details = error instanceof HttpError && error.details !== undefined ? { details: error.details } : {}
-            sendJson(res, status, { ok: false, code, error: String((error && error.message) || error), ...details })
+            if (error instanceof HttpError) {
+              sendJson(res, error.status, { ok: false, code: error.code, error: error.code, details: error.details ?? { reason: 'invalid-request' } })
+            } else {
+              // An exception from the service need not be pre-commit.
+              sendJson(res, 500, { ok: false, code: 'commit-unknown', error: 'commit-unknown', details: { reason: 'unexpected-failure' } })
+            }
           }
         },
       }),

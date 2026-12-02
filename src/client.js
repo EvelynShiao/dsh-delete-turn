@@ -105,16 +105,18 @@ window.__ModuleLoader__.load({
       'dialog.title.turn': '删除这一轮？',
       'dialog.title.step': '删除这一步？',
       'dialog.title.reply': '删除这条回复？',
-      'dialog.desc.message': '这条消息将从模型上下文中移除并隐藏，正文随后从会话日志中物理擦除（真删除，字节不留）。',
+      'dialog.desc.message': '只删除这条消息，不删除整轮。',
       'dialog.desc.turn': '这一轮（含你的提问、注入上下文、全部回复与工具结果）将从模型上下文中移除；它之后的轮次原样保留，在对话视图里直接接上来。正文随后物理擦除。',
       'dialog.desc.step': '这一步的回复与它请求的工具结果将一并从模型上下文中移除，同一回合的其它步骤保留。正文随后物理擦除。',
       'dialog.desc.reply': '这条回复连同它的思考、工具调用与注入上下文将从模型上下文中移除，你的提问会保留。正文随后物理擦除。',
-      'dialog.note': '真删除：正文从会话日志中物理擦除，一个字节都不留。',
-      'dialog.busyWarning': '当前回复正在生成；删除会先停止它，再继续。',
-      'dialog.extraWarning': '这段范围里还夹着别的内容；确认后会一并移除。',
-      'dialog.confirmExtra': '一并删除',
+      'dialog.note': '成功后，目标事件会从本机会话日志移除，不留删除占位符。',
+      'dialog.busyWarning': '当前会话正在处理任务。可以保持会话打开，等任务结束再删除。',
+      'dialog.close': '关闭',
+      'diagnostic.reload': '请刷新页面并重开这个会话，先核对日志状态。',
       'dialog.cancel': '取消',
       'dialog.confirm': '删除',
+      'dialog.confirm.message': '只删这条消息',
+      'dialog.confirm.turn': '删除整轮',
       'dialog.pending': '删除中…',
       'dialog.retry': '重试',
       'dialog.title.batch': '删除选中的内容？',
@@ -141,7 +143,32 @@ window.__ModuleLoader__.load({
       'error.not-deletable': '这个位置不支持删除。',
       'error.range-not-clean': '目标区间包含其它内容，已取消删除。',
       'error.nothing-to-delete': '这个回合没有可删除的回复内容。',
-      'error.stale': '会话刚刚发生了变化，请重试。',
+      'error.stale': '会话记录已经变化，请关掉确认框后重新选中目标。',
+      'error.physical-unavailable': '物理删除服务（dsh-session-kit 插件）未加载或未启用，内容没有被删。请检查该插件状态后重试。',
+      'error.physical-refused': '当前选区未通过安全检查，日志没有改写。请查看下方原因并调整选区；不会改用占位符。',
+      'error.physical-busy': '会话正在生成、处理队列或执行维护。等当前操作结束后再试；若记录已变化，需重新选择。',
+      'error.physical-disabled': '本机关闭了物理删除。此操作没有改写日志。',
+      'error.physical-no-handle': '宿主尚未取得会话日志的写入句柄。请重开会话后重新选择。',
+      'error.physical-no-file': '找不到会话日志文件。请确认本机保存状态，再重开会话。',
+      'error.physical-not-durable': '会话日志尚未确认写入磁盘。请等保存完成后再试。',
+      'error.physical-legacy-pending': '这段历史还有待处理的旧版删除。请等待处理结束，再重开会话核对。',
+      'error.physical-snapshot-mismatch': '磁盘日志与当前会话不一致，可能有尚未同步的写入或继承历史。请重开后重新选择；若仍出现，请保留日志并排查。',
+      'error.physical-excise-failed': '无法生成通过校验的新日志，没有提交删除。请尝试缩小或调整选区。',
+      'error.physical-rebuild-failed': '宿主无法从候选日志重建会话，没有提交删除。请重开会话后重新选择；若仍出现，请保留日志并排查。',
+      'error.physical-write-unconfirmed': '日志写入失败，无法确认原日志已完整恢复。请重开会话核对，不要直接重试。',
+      'diagnostic.more': '还有其他阻塞项。',
+      'diagnostic.target': '选项',
+      'diagnostic.seq': '事件序号',
+      'blocker.snapshot': '当前历史快照或轮次边界不能安全校验。',
+      'blocker.target': '目标无效、不在当前上下文，或不能单独删除。',
+      'blocker.range': '选区还包含未选中的内容。',
+      'blocker.inbox': '选区涉及输入队列记录，删除时无法安全保留其余队列状态。',
+      'blocker.lineage': '其他记录依赖所选内容，无法只删除这部分。',
+      'blocker.boundary': '无法确认所选记录的归属或结束边界。',
+      'blocker.unknown': '当前选区触发了未知的安全检查。',
+      'error.view-reload-failed': '删除已写入本地日志，但界面没能重新加载。请关闭后重开会话，不要再次删除。',
+      'error.history-written-reopen': '本地日志已改写，但宿主没有完成内存切换。请重开会话核对，不要再次删除。',
+      'error.commit-unknown': '未收到可靠的删除结果。请重开会话核对，不要直接重试。',
       'error.forbidden': '请求来源不被允许。',
       'error.generic': '删除失败，请重试。',
     }
@@ -155,16 +182,18 @@ window.__ModuleLoader__.load({
       'dialog.title.turn': 'Delete this turn?',
       'dialog.title.step': 'Delete this step?',
       'dialog.title.reply': 'Delete this reply?',
-      'dialog.desc.message': 'This message leaves the model context and is hidden from the transcript; its payload is then physically erased from the session log (true delete, no bytes kept).',
+      'dialog.desc.message': 'Delete only this message, not the whole turn.',
       'dialog.desc.turn': 'This turn (your prompt, injected context, every reply step and tool result) leaves the model context. Later turns stay exactly where they are and simply move up in the transcript. Payloads are physically erased afterwards.',
       'dialog.desc.step': 'This step and the tool results it requested leave the model context together; other steps in the same turn stay. Payloads are physically erased afterwards.',
       'dialog.desc.reply': 'This reply leaves the model context together with its reasoning, tool calls and injected context; your prompt stays. Payloads are physically erased afterwards.',
-      'dialog.note': 'True delete: payloads are physically erased from the session log - not a single byte is kept.',
-      'dialog.busyWarning': 'A reply is still generating; deleting will stop it first.',
-      'dialog.extraWarning': 'This range also covers other content; confirming removes it as well.',
-      'dialog.confirmExtra': 'Delete all of it',
+      'dialog.note': 'On success, the selected events are removed from the local session log without a deletion placeholder.',
+      'dialog.busyWarning': 'The session is still working. Keep it open and wait for the current operation to finish.',
+      'dialog.close': 'Close',
+      'diagnostic.reload': 'Refresh the page and reopen this session to check the history first.',
       'dialog.cancel': 'Cancel',
       'dialog.confirm': 'Delete',
+      'dialog.confirm.message': 'Delete only this message',
+      'dialog.confirm.turn': 'Delete whole turn',
       'dialog.pending': 'Deleting...',
       'dialog.retry': 'Retry',
       'dialog.title.batch': 'Delete the selected items?',
@@ -191,7 +220,32 @@ window.__ModuleLoader__.load({
       'error.not-deletable': 'This position cannot be deleted.',
       'error.range-not-clean': 'The target window contains unrelated content; the delete was cancelled.',
       'error.nothing-to-delete': 'This turn has no reply content to delete.',
-      'error.stale': 'The session just changed; try again.',
+      'error.stale': 'History changed. Close this dialog and select the target again.',
+      'error.physical-unavailable': 'The physical writer (dsh-session-kit plugin) is not loaded or disabled. Nothing was deleted. Check that plugin and retry.',
+      'error.physical-refused': 'The selection did not pass the safety checks. The log was not rewritten. Check the reason below and adjust the selection. No placeholder is used.',
+      'error.physical-busy': 'The session is generating, processing queued input, or undergoing maintenance. Wait for it to finish. If history changed, select the target again.',
+      'error.physical-disabled': 'Physical deletion is disabled on this host. The log was not rewritten.',
+      'error.physical-no-handle': 'The host does not have a writable history handle. Reopen the session and select the target again.',
+      'error.physical-no-file': 'The session log file was not found. Check local persistence, then reopen the session.',
+      'error.physical-not-durable': 'The session log has not been confirmed on disk. Wait for it to save, then try again.',
+      'error.physical-legacy-pending': 'An earlier deletion still needs processing. Wait for it to finish, then reopen the session to check.',
+      'error.physical-snapshot-mismatch': 'The on-disk log does not match the live history. It may have unsaved changes or inherited history. Reopen and reselect. If it persists, keep the log for investigation.',
+      'error.physical-excise-failed': 'The updated log could not be validated. No deletion was committed. Try a narrower or different selection.',
+      'error.physical-rebuild-failed': 'The host could not restore the proposed history. No deletion was committed. Reopen and reselect. If it persists, keep the log for investigation.',
+      'error.physical-write-unconfirmed': 'Writing the log failed, and complete restoration was not confirmed. Reopen and check before taking any further action.',
+      'diagnostic.more': 'Other blockers are not shown.',
+      'diagnostic.target': 'Selection item',
+      'diagnostic.seq': 'Event sequence',
+      'blocker.snapshot': 'The current history snapshot or turn brackets could not be validated.',
+      'blocker.target': 'The target is invalid, absent from context, or cannot be deleted on its own.',
+      'blocker.range': 'The range also covers unselected content.',
+      'blocker.inbox': 'The target involves inbox records; safe replay of the remaining queue could not be established.',
+      'blocker.lineage': 'Other records depend on the target, so this selection cannot be removed on its own.',
+      'blocker.boundary': 'The owner or closing boundary of these events could not be established.',
+      'blocker.unknown': 'This selection triggered an unknown safety check.',
+      'error.view-reload-failed': 'Deletion is saved, but the view could not reload. Reopen the conversation; do not delete again.',
+      'error.history-written-reopen': 'The local log was rewritten, but the host did not finish reloading it. Reopen to verify; do not delete again.',
+      'error.commit-unknown': 'The deletion result could not be confirmed. Reopen to verify before taking any further action.',
       'error.forbidden': 'The request origin is not allowed.',
       'error.generic': 'Delete failed; try again.',
     }
@@ -347,17 +401,22 @@ window.__ModuleLoader__.load({
 
     // --- host view resync (fork) ----------------------------------------------
     //
-    // 官方聊天视图按 append 事件渲染，不会因后续 replace 撤销已经画出来的行，
-    // 所以删除落地后必须重建历史源（官方 Session.resync()），被删的行才会当场
-    // 消失（不用重启/切会话）。无此面时静默退化为插件自己的隐藏表。
+    // Physical excision reassigns seqs. Reopen the retained history stream to
+    // install a fresh baseline rather than hiding rows from the old one.
 
     let clientSessions = null
 
-    function resyncHostView(sessionId) {
-      try {
-        const session = clientSessions?.binding?.(sessionId)?.session
-        if (session && typeof session.resync === 'function') Promise.resolve(session.resync()).catch(() => {})
-      } catch { /* 无此面时退化为插件自己的隐藏表 */ }
+    async function resyncHostView(sessionId) {
+      const binding = clientSessions?.binding?.(sessionId)
+      if (!binding) return // A detached view opens fresh on its next mount.
+      const { session, eventSource } = binding
+      const prior = eventSource?.getSnapshot()?.revision
+      if (session.getSnapshot?.().openState === 'cold' && typeof session.open === 'function') await session.open()
+      else if (typeof session.resync === 'function') await session.resync()
+      else throw new Error('Client history reset unavailable')
+      if (clientSessions.binding(sessionId)?.session !== session) return
+      const current = eventSource?.getSnapshot()?.revision
+      if (session.getSnapshot?.().openState !== 'open' || !(current > prior)) throw new Error('Client history did not reopen')
     }
 
     // --- controller -----------------------------------------------------------
@@ -367,6 +426,7 @@ window.__ModuleLoader__.load({
         this.sessionId = sessionId
         this.listeners = new Set()
         this.inflight = null
+        this.historyEpoch = 0
         this.animateOnce = false
         this.view = Object.freeze({
           hidden: new Map(),
@@ -394,9 +454,9 @@ window.__ModuleLoader__.load({
           selected: new Map(),
           pending: false,
           failure: null,
-          // How many unrelated nodes the last attempt reported it would also
-          // remove (the forced-confirmation prompt).
-          foreignCount: 0,
+          blockers: [],
+          moreBlockers: false,
+          requiresReload: false,
           revision: 0,
         })
       }
@@ -442,10 +502,12 @@ window.__ModuleLoader__.load({
         if (this.view.loaded && force !== true) return Promise.resolve()
         this.refreshedAt = Date.now()
         const url = `${ROUTE_PREFIX}/state?sessionId=${encodeURIComponent(this.sessionId)}`
-        const pending = fetch(url, { headers: { accept: 'application/json' } })
+        const epoch = this.historyEpoch
+        const pending = fetch(url, { cache: 'no-store', headers: { accept: 'application/json' } })
           .then(async (res) => {
             const data = await res.json().catch(() => ({}))
             if (!res.ok || !data.ok) throw new Error(data && data.error ? String(data.error) : `HTTP ${res.status}`)
+            if (epoch !== this.historyEpoch) return
             const hidden = new Map()
             for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
               if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : 'message')
@@ -474,13 +536,13 @@ window.__ModuleLoader__.load({
               }
             }
             const surfaceThrough = typeof data.lastSeq === 'number' ? data.lastSeq : -1
-            this.publish({ hidden, hiddenVia, surface, turnSeqs, replyTurns, edits, markerTurns, ids, busy: data.busy === true, surfaceReady: true, surfaceThrough, loaded: true, loadError: false })
+            this.publish({ physicalRevision: data.physicalRevision, hidden, hiddenVia, surface, turnSeqs, replyTurns, edits, markerTurns, ids, busy: data.busy === true, surfaceReady: true, surfaceThrough, loaded: true, loadError: false })
           })
           .catch(() => {
-            this.publish({ loadError: true })
+            if (epoch === this.historyEpoch) this.publish({ loadError: true })
           })
           .finally(() => {
-            this.inflight = null
+            if (this.inflight === pending) this.inflight = null
           })
         this.inflight = pending
         return pending
@@ -533,14 +595,17 @@ window.__ModuleLoader__.load({
         if (this.view.pending) return
         const selecting = on === true
         if (selecting === this.view.selecting) return
-        this.publish({ selecting, selected: selecting ? this.view.selected : new Map(), dialog: null, failure: null, foreignCount: 0 })
+        this.publish({ selecting, selected: selecting ? this.view.selected : new Map(), dialog: null,
+          failure: this.view.requiresReload ? this.view.failure : null, blockers: [], moreBlockers: false })
       }
 
-      toggleSelected(key, target) {
-        if (this.view.pending || typeof key !== 'string' || key === '' || target === null || target === undefined) return
+      toggleSelected(key, target, revision) {
+        if (this.view.pending || typeof key !== 'string' || key === '' || !target) return
+        if (this.view.requiresReload) return this.open(target, revision)
+        if (typeof revision !== 'string' || revision !== this.view.physicalRevision) return this.staleSelection()
         const selected = new Map(this.view.selected)
         if (selected.has(key)) selected.delete(key)
-        else selected.set(key, target)
+        else selected.set(key, { ...target, revision })
         this.publish({ selected })
       }
 
@@ -551,7 +616,7 @@ window.__ModuleLoader__.load({
         const count = this.view.selected.size
         if (count === 0 || this.view.pending) return
         if (getPrefs().ask) {
-          this.publish({ dialog: { mode: 'batch', count }, failure: null, foreignCount: 0 })
+          this.publish({ dialog: { mode: 'batch', count }, failure: this.view.requiresReload ? this.view.failure : null, blockers: [], moreBlockers: false })
           return
         }
         void this.performBatch().then((result) => {
@@ -559,166 +624,137 @@ window.__ModuleLoader__.load({
         })
       }
 
-      // One request carries every selected target. The host fuses the windows
-      // and lands them back to back, so a batch can never land half of itself.
-      async performBatch(options) {
-        if (this.view.pending) return { failure: null }
-        const force = options !== undefined && options.force === true
-        const requested = [...this.view.selected.values()]
-        if (requested.length === 0) return { failure: null }
-        this.publish({ pending: true, failure: null, foreignCount: 0 })
-        try {
-          await this.load(true)
-          // A target the fresh surface no longer holds means the log moved under
-          // the selection: refuse the whole batch instead of landing the part
-          // that still resolves.
-          const resolved = requested.map((target) => this.resolveTarget(target))
-          if (resolved.some((target) => target === null || target === undefined)) {
-            this.publish({ pending: false, failure: 'stale' })
-            return { failure: 'stale' }
-          }
-          const targets = resolved.map((target) => {
-            const out = { mode: target.mode }
-            if (typeof target.seq === 'number') out.seq = target.seq
-            if (typeof target.turn === 'number') out.turn = target.turn
-            if (typeof target.messageId === 'string') out.messageId = target.messageId
-            return out
-          })
-          const res = await fetch(`${ROUTE_PREFIX}/delete`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: this.sessionId, targets, ...(force ? { force: true } : {}) }),
-          })
-          const data = await res.json().catch(() => ({}))
-          if (!res.ok || !data.ok) {
-            const code = data && data.code ? String(data.code) : 'generic'
-            const foreignCount = data && data.details && typeof data.details.foreign === 'number' ? data.details.foreign : 0
-            this.publish({ pending: false, failure: code, foreignCount })
-            // `partial` means the log moved between two appends: re-read so the
-            // transcript shows what actually landed, not the pre-batch picture.
-            if (code === 'partial') await this.load(true)
-            return { failure: code }
-          }
-          const hidden = new Map(this.view.hidden)
-          for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
-            if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : 'message')
-          }
-          const hiddenVia = new Map(this.view.hiddenVia)
-          for (const [via, seq] of hiddenViaOf(data.hidden)) hiddenVia.set(via, seq)
-          this.animateOnce = true
-          // Leaving the mode after a landed batch keeps the next click an
-          // ordinary delete: the marks are gone, so staying would only widen it.
-          this.publish({ pending: false, selecting: false, dialog: null, hidden, hiddenVia, selected: new Map(), loaded: true, loadError: false })
-          resyncHostView(this.sessionId)
-          return { failure: null }
-        } catch {
-          this.publish({ pending: false, failure: 'generic' })
-          return { failure: 'generic' }
-        }
+      // Closing a dialog or refreshing /state does not prove that the host
+      // reconciled a write. Keep this latch for the life of this page.
+      reloadFailure(failure) {
+        this.historyEpoch += 1
+        this.inflight = null
+        this.publish({ pending: false, requiresReload: true, failure, blockers: [], moreBlockers: false,
+          physicalRevision: undefined, selected: new Map() })
+        return { failure }
       }
 
-      open(target) {
+      reportPhysicalFailure(data) {
+        const allowed = ['invalid', 'forbidden', 'session-not-active', 'physical-unavailable', 'stale',
+          'physical-refused', 'physical-busy', 'physical-disabled', 'physical-no-handle', 'physical-no-file',
+          'physical-not-durable', 'physical-legacy-pending', 'physical-snapshot-mismatch',
+          'physical-excise-failed', 'physical-rebuild-failed', 'physical-write-unconfirmed', 'history-written-reopen']
+        const failure = allowed.includes(data?.code) ? data.code : 'commit-unknown'
+        if (failure === 'stale') return this.staleSelection()
+        if (['history-written-reopen', 'physical-write-unconfirmed', 'commit-unknown'].includes(failure)) return this.reloadFailure(failure)
+        const details = data?.details
+        const groups = {
+          snapshot: ['invalid-snapshot', 'invalid-surface', 'unsettled-or-invalid-brackets'],
+          target: ['no-targets', 'invalid-target', 'ambiguous-message-id', 'not-deletable', 'already-deleted',
+            'nothing-to-delete', 'conflicting-target-address', 'missing-message-id'],
+          range: ['range-not-clean'],
+          inbox: ['unsupported-inbox-history', 'message-inbox-rewrite-required', 'turn-inbox-rewrite-required'],
+          lineage: ['carrier-lineage-rewrite-required', 'replacement-lineage-rewrite-required', 'message-source-lineage-rewrite-required',
+            'shadowed-event-lineage-rewrite-required', 'settlement-source-lineage-rewrite-required', 'retained-settlement-lineage',
+            'retained-reference-rewrite-required'],
+          boundary: ['unproven-turn-boundary', 'unproven-turn-event', 'unproven-turn-control-event', 'unproven-prefix-context',
+            'unsupported-turn-outcome', 'unproven-step-boundary', 'unproven-settlement-event'],
+        }
+        const input = failure === 'physical-refused' && Array.isArray(details?.blockers) ? details.blockers : []
+        const blockers = input.slice(0, 8).map((entry) => ({
+          group: Object.keys(groups).find((key) => groups[key].includes(entry?.code)) ?? 'unknown',
+          seq: Number.isSafeInteger(entry?.seq) && entry.seq >= 0 ? entry.seq : undefined,
+          targetIndex: Number.isSafeInteger(entry?.targetIndex) && entry.targetIndex >= 0 ? entry.targetIndex : undefined,
+        }))
+        if (failure === 'physical-refused' && blockers.length === 0) {
+          blockers.push({ group: details?.reason === 'no-targets' ? 'target' : 'unknown' })
+        }
+        this.publish({ pending: false, failure, blockers, moreBlockers: failure === 'physical-refused' && (details?.moreBlockers === true || input.length > 8) })
+        return { failure }
+      }
+
+      staleSelection() {
+        // A stale confirmation must never inherit the next revision. Invalidate
+        // older GETs and drop batch marks so the user can select again.
+        this.historyEpoch += 1
+        this.inflight = null
+        this.publish({ pending: false, failure: 'stale', blockers: [], moreBlockers: false, physicalRevision: undefined, selected: new Map() })
+        void this.load(true)
+        return { failure: 'stale' }
+      }
+
+      async physicalDelete(body) {
+        if (this.view.requiresReload) return { failure: this.view.failure }
+        if (typeof body.revision !== 'string' || body.revision !== this.view.physicalRevision) return this.staleSelection()
+        this.publish({ pending: true, failure: null, blockers: [], moreBlockers: false })
+        try {
+          const res = await fetch(`${ROUTE_PREFIX}/delete-physical`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ...body, sessionId: this.sessionId }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) return this.reportPhysicalFailure(data)
+          if (data?.ok !== true || data.physical?.ok !== true) return this.reloadFailure('commit-unknown')
+        } catch {
+          return this.reloadFailure('commit-unknown')
+        }
+        this.historyEpoch += 1
+        this.inflight = null
+        this.publish({ dialog: null, selecting: false, selected: new Map(),
+          physicalRevision: undefined, hidden: new Map(), hiddenVia: new Map(), edits: new Map(),
+          surface: new Set(), turnSeqs: new Set(), replyTurns: new Set(), markerTurns: new Set(), ids: {},
+          surfaceReady: false, surfaceThrough: -1, loaded: false })
+        try {
+          await resyncHostView(this.sessionId)
+        } catch {
+          this.publish({ dialog: body.targets ? { mode: 'batch' } : body })
+          return this.reloadFailure('view-reload-failed')
+        }
+        this.publish({ pending: false })
+        void this.load(true)
+        return { failure: null }
+      }
+
+      async performBatch() {
+        if (this.view.requiresReload) return { failure: this.view.failure }
+        if (this.view.pending || this.view.selected.size === 0) return { failure: null }
+        const targets = [...this.view.selected.values()]
+        const revision = targets[0].revision
+        if (targets.some((target) => target.revision !== revision)) return this.staleSelection()
+        return this.physicalDelete({ revision, targets })
+      }
+
+      open(target, revision) {
         this.load()
-        this.publish({ dialog: target, failure: null })
+        this.publish({ dialog: { ...target, revision }, failure: this.view.requiresReload ? this.view.failure : null, blockers: [], moreBlockers: false })
       }
 
       close() {
         if (this.view.pending) return
-        this.publish({ dialog: null, failure: null, foreignCount: 0 })
+        this.publish({ dialog: null, failure: this.view.requiresReload ? this.view.failure : null, blockers: [], moreBlockers: false })
       }
 
-      // `force` re-submits after the "the window also swallows N unrelated
-      // nodes" report, which is the only refusal the dialog turns into a second
-      // question instead of a dead end.
-      async confirm(options) {
-        const force = options !== undefined && options.force === true
+      async confirm() {
+        if (this.view.failure && !['physical-busy', 'physical-not-durable'].includes(this.view.failure)) return
         const target = this.view.dialog
-        if (target !== null && typeof target === 'object' && target.mode === 'batch') {
-          await this.performBatch({ force })
-          return
-        }
-        await this.perform(target, { force })
+        if (target?.mode === 'batch') await this.performBatch()
+        else await this.perform(target)
       }
 
       // The entry every action uses. With "ask" on, it opens the confirmation
       // dialog as before. With it off, it deletes straight away - and since a
       // silent failure would have nowhere to surface, a failed attempt opens the
       // dialog carrying its error so the user can retry or cancel.
-      async trigger(target) {
+      async trigger(target, revision) {
         if (target === null || target === undefined || this.view.pending) return
         if (getPrefs().ask) {
-          this.open(target)
+          this.open(target, revision)
           return
         }
-        const result = await this.perform(target)
-        if (result.failure !== null) this.publish({ dialog: target, pending: false, failure: result.failure })
+        const requested = { ...target, revision }
+        const result = await this.perform(requested)
+        if (result.failure !== null) this.publish({ dialog: requested, pending: false, failure: result.failure })
       }
 
-      async perform(requested, options) {
-        if (requested === null || this.view.pending) return { failure: null }
-        const force = options !== undefined && options.force === true
-        this.publish({ pending: true, failure: null, foreignCount: 0 })
-        try {
-          // The live node can move while the dialog sits open: another producer
-          // (dsh-edit-turn) rewrites the message in place, and the replacement
-          // this row pointed at is shadowed by the time we submit. Re-read the
-          // snapshot, aim at the current chain head, and retry once when the
-          // first attempt reports content that has already left the context.
-          await this.load(true)
-          let target = this.resolveTarget(requested)
-          let result = await this.deleteOnce(target, force)
-          if (!result.ok && result.code === 'already-deleted') {
-            await this.load(true)
-            const next = this.resolveTarget(target)
-            if (next.seq !== target.seq) {
-              target = next
-              result = await this.deleteOnce(next, force)
-            }
-          }
-          if (!result.ok) {
-            const foreignCount = result.details && typeof result.details.foreign === 'number' ? result.details.foreign : 0
-            this.publish({ pending: false, failure: result.code, foreignCount })
-            return { failure: result.code }
-          }
-          const data = result.data
-          const hidden = new Map(this.view.hidden)
-          for (const item of Array.isArray(data.hidden) ? data.hidden : []) {
-            if (item && typeof item.seq === 'number') hidden.set(item.seq, typeof item.mode === 'string' ? item.mode : target.mode)
-          }
-          const hiddenVia = new Map(this.view.hiddenVia)
-          for (const [via, seq] of hiddenViaOf(data.hidden)) hiddenVia.set(via, seq)
-          this.animateOnce = true
-          this.publish({ pending: false, dialog: null, hidden, hiddenVia, loaded: true, loadError: false })
-          resyncHostView(this.sessionId)
-          return { failure: null }
-        } catch {
-          this.publish({ pending: false, failure: 'generic' })
-          return { failure: 'generic' }
-        }
-      }
-
-      // Map a dialog target onto the current chain head, so a row that another
-      // producer rewrote in place is deleted through its live replacement.
-      resolveTarget(target) {
-        if (!target || typeof target.seq !== 'number' || this.view.edits.size === 0) return target
-        const chain = chainSeqs(target.seq, this.view.edits)
-        const seq = chain[chain.length - 1]
-        return seq === target.seq ? target : { ...target, seq }
-      }
-
-      async deleteOnce(target, force) {
-        const res = await fetch(`${ROUTE_PREFIX}/delete`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId: this.sessionId, ...target, ...(force === true ? { force: true } : {}) }),
-        })
-        const data = await res.json().catch(() => ({}))
-        if (res.ok && data.ok) return { ok: true, data }
-        return {
-          ok: false,
-          code: data && data.code ? String(data.code) : 'generic',
-          details: data && data.details ? data.details : undefined,
-        }
+      async perform(requested) {
+        if (!requested || this.view.pending) return { failure: null }
+        return this.physicalDelete(requested)
       }
 
       dispose() {
@@ -737,7 +773,7 @@ window.__ModuleLoader__.load({
         case 'context':
         case 'steering': {
           const seq = typeof data.seq === 'number' ? data.seq : node.anchorSeq
-          return typeof seq === 'number' ? { mode: 'message', seq, label: 'message' } : null
+          return typeof seq === 'number' ? { mode: 'message', seq, label: 'message', ...(typeof data.messageId === 'string' ? { messageId: data.messageId } : {}) } : null
         }
         case 'tool-call': {
           const root = data.root
@@ -773,7 +809,7 @@ window.__ModuleLoader__.load({
       if (node.kind !== 'user') return null
       const data = node.data || {}
       const seq = typeof data.seq === 'number' ? data.seq : node.anchorSeq
-      return typeof seq === 'number' ? { mode: 'turn', seq, label: 'turn' } : null
+      return typeof seq === 'number' ? { mode: 'turn', seq, label: 'turn', ...(typeof data.messageId === 'string' ? { messageId: data.messageId } : {}) } : null
     }
 
     // Stable identity of one selectable target across snapshot refreshes: a
@@ -1106,7 +1142,7 @@ window.__ModuleLoader__.load({
         : (event) => {
             event.preventDefault()
             event.stopPropagation()
-            controller.trigger(target)
+            controller.trigger(target, view.physicalRevision)
           }
       // The second action is wired only where a turn target exists (and stays
       // hidden by the row attribute otherwise), so a row can never offer an
@@ -1123,7 +1159,7 @@ window.__ModuleLoader__.load({
             : (event) => {
                 event.preventDefault()
                 event.stopPropagation()
-                controller.trigger(turnTarget)
+                controller.trigger(turnTarget, view.physicalRevision)
               }
       }
       // Multi-select: the same host carries the toggle. Outside selection mode
@@ -1156,7 +1192,7 @@ window.__ModuleLoader__.load({
           event.preventDefault()
           event.stopPropagation()
           if (!controller.view.selecting) controller.setSelecting(true)
-          controller.toggleSelected(key, pick)
+          controller.toggleSelected(key, pick, view.physicalRevision)
         }
       }
       const anchor = node.kind === 'user' || node.kind === 'steering' ? row.querySelector('[class*="_actions"]') : null
@@ -1181,7 +1217,7 @@ window.__ModuleLoader__.load({
     // Reasoning rows live inside their assistant message: their action targets
     // the enclosing step, so a multi-step turn can drop one step's reasoning
     // and tool work without touching the other steps.
-    function injectThinkAction(think, target, controller, t) {
+    function injectThinkAction(think, target, controller, t, revision) {
       const label = t('action.tooltip.step')
       let entry = thinkActions.get(think)
       if (!entry) {
@@ -1198,7 +1234,7 @@ window.__ModuleLoader__.load({
       button.onclick = (event) => {
         event.preventDefault()
         event.stopPropagation()
-        controller.trigger(target)
+        controller.trigger(target, revision)
       }
       if (host.parentElement !== think) think.appendChild(host)
     }
@@ -1283,7 +1319,7 @@ window.__ModuleLoader__.load({
      *
      * snapshot 里没有这一行，不代表它不能删：官方的复制按钮就在同一行上。
      * 宿主没有把 seq 写到 DOM 上，但 flow-key 里通常带着消息 id——用 `/state`
-     * 下发的 `ids`（id → seq）反查；再退一步，取 key 里落在 surface 上的数字。
+     * 下发的 `ids`（id → seq）反查；不能从任意数字片段猜目标。
      *
      * @param {string} key - `data-chat-flow-key`。
      * @param {object} view - 插件状态（含 ids / surface）。
@@ -1296,16 +1332,11 @@ window.__ModuleLoader__.load({
         const seq = ids[match[0]]
         if (typeof seq === 'number') return { kind: 'user', data: { seq }, anchorSeq: seq }
       }
-      // key 里没有 id：取最大、且确实在表面上的数字（flow key 常见形态是
-      // `["user", 72]` 或 `user-72`）。
-      let best = -1
-      for (const match of key.matchAll(/\d+/g)) {
-        const value = Number(match[0])
-        if (!Number.isSafeInteger(value)) continue
-        if (view.surface instanceof Set && !view.surface.has(value)) continue
-        if (value > best) best = value
-      }
-      return best >= 0 ? { kind: 'user', data: { seq: best }, anchorSeq: best } : null
+      // Only exact known host key shapes can encode a seq.
+      const match = /^(?:\["user",\s*(\d+)\]|user-(\d+))$/.exec(key)
+      if (!match) return null
+      const seq = Number(match[1] ?? match[2])
+      return Number.isSafeInteger(seq) && view.surface?.has(seq) ? { kind: 'user', data: { seq }, anchorSeq: seq } : null
     }
 
     function applyDom(snapshot, view, controller, t) {
@@ -1317,6 +1348,9 @@ window.__ModuleLoader__.load({
       // Turns that still have a visible content row. Computed from the ledger
       // (not from DOM heights) so it is stable across the pass.
       const contentTurns = new Set()
+      // A turn whose reply is gone keeps only its prompt; the "finished in ..."
+      // disclosure must not outlive that reply.
+      const replyContentTurns = new Set()
       for (const row of rows) {
         const key = row.getAttribute('data-chat-flow-key')
         if (!key) continue
@@ -1328,6 +1362,7 @@ window.__ModuleLoader__.load({
         const seqs = expandSeqs(seqsFor(node), view.edits)
         if (isRowHidden(view.hidden, view.hiddenVia, seqs)) continue
         contentTurns.add(turn)
+        if (node.kind === 'assistant-step' || node.kind === 'tool-call') replyContentTurns.add(turn)
       }
 
       for (const row of rows) {
@@ -1373,7 +1408,9 @@ window.__ModuleLoader__.load({
         for (const seq of seqs) if (typeof seq === 'number' && seq > maxSeq) maxSeq = seq
         // A disclosure row follows its turn: with no visible content row left,
         // it is an orphan and leaves too.
-        const orphaned = DISCLOSURE_KINDS.has(node.kind) && turn !== null && turn !== '' && !contentTurns.has(turn)
+        const orphaned = turn !== null && turn !== '' && (node.kind === 'turn-tail' || node.kind === 'turn-process'
+          ? !replyContentTurns.has(turn)
+          : DISCLOSURE_KINDS.has(node.kind) && !contentTurns.has(turn))
         const hidden = orphaned || isRowHidden(view.hidden, view.hiddenVia, seqs)
         setRowHidden(row, hidden, animate)
         const target = hidden ? null : liveTarget(targetFor(node), view.edits)
@@ -1411,7 +1448,7 @@ window.__ModuleLoader__.load({
         const beyondSnapshot = typeof seq === 'number' && view.surfaceReady && seq > view.surfaceThrough
         const allowed = seq !== undefined && !view.hidden.has(seq) && (!view.surfaceReady || view.surface.has(seq) || beyondSnapshot)
         if (!allowed) removeThinkAction(think)
-        else injectThinkAction(think, { mode: 'step', seq, label: 'step' }, controller, t)
+        else injectThinkAction(think, { mode: 'step', seq, label: 'step' }, controller, t, view.physicalRevision)
       }
       // 排队/插队条目：宿主把它们画成 pending steering 气泡——带
       // data-pending-steering、没有 data-chat-flow-key，上面的 flow-key 扫描
@@ -1551,7 +1588,7 @@ window.__ModuleLoader__.load({
         'aria-label': label,
         title: label,
         disabled: view.pending,
-        onClick: () => controller.trigger({ mode: 'reply', messageId }),
+        onClick: () => controller.trigger({ mode: 'reply', messageId }, view.physicalRevision),
         children: jsx(TrashIcon, {}),
       })
     }
@@ -1617,14 +1654,13 @@ window.__ModuleLoader__.load({
       const target = view.dialog
       const mode = target && typeof target.mode === 'string' ? target.mode : 'message'
       const failure = view.failure
-      // The one refusal that is a question rather than a dead end: the window
-      // also swallows N unrelated nodes. The button becomes an explicit
-      // "delete them too", and confirming re-submits with `force`.
-      const forced = failure === 'range-not-clean'
+      const cannotRetry = failure !== null && !['physical-busy', 'physical-not-durable'].includes(failure)
+      const closeLabel = t(cannotRetry ? 'dialog.close' : 'dialog.cancel')
+      const confirmLabel = mode === 'message' || mode === 'turn' ? `dialog.confirm.${mode}` : 'dialog.confirm'
       return jsx(primitives.Modal, {
         open: target !== null,
         title: t(`dialog.title.${mode}`),
-        closeLabel: t('dialog.cancel'),
+        closeLabel,
         onClose: () => controller.close(),
         footer: jsxs(Fragment, {
           children: [
@@ -1633,21 +1669,15 @@ window.__ModuleLoader__.load({
               size: 'md',
               disabled: view.pending,
               onClick: () => controller.close(),
-              children: t('dialog.cancel'),
+              children: closeLabel,
             }),
-            jsx(primitives.Button, {
+            cannotRetry ? null : jsx(primitives.Button, {
               variant: 'primary',
               size: 'md',
               className: 'dshdt-danger',
               disabled: view.pending,
-              onClick: () => controller.confirm(forced ? { force: true } : undefined),
-              children: view.pending
-                ? t('dialog.pending')
-                : forced
-                  ? t('dialog.confirmExtra')
-                  : failure
-                    ? t('dialog.retry')
-                    : t('dialog.confirm'),
+              onClick: () => controller.confirm(),
+              children: t(view.pending ? 'dialog.pending' : failure ? 'dialog.retry' : confirmLabel),
             }),
           ],
         }),
@@ -1655,16 +1685,17 @@ window.__ModuleLoader__.load({
           children: [
             jsx('p', { className: 'dshdt-dialog-text', children: t(`dialog.desc.${mode}`) }),
             jsx('p', { className: 'dshdt-dialog-note', children: t('dialog.note') }),
-            view.busy ? jsx('p', { className: 'dshdt-dialog-warn', children: t('dialog.busyWarning') }) : null,
-            forced
-              ? jsx('p', {
-                  className: 'dshdt-dialog-warn',
-                  children: t('dialog.extraWarning') + (view.foreignCount > 0 ? ' ×' + String(view.foreignCount) : ''),
-                })
-              : null,
-            failure === null || forced
-              ? null
-              : jsx('p', { className: 'dshdt-dialog-error', role: 'status', children: t(`error.${failure}`) }),
+            !failure && view.busy ? jsx('p', { className: 'dshdt-dialog-warn', children: t('dialog.busyWarning') }) : null,
+            failure === null ? null : jsx('p', { className: 'dshdt-dialog-error', role: 'status', children: t(`error.${failure}`) }),
+            view.blockers.length > 0 ? jsx('ul', { className: 'dshdt-dialog-note', children: view.blockers.map((blocker, index) => {
+              const coordinates = [
+                Number.isSafeInteger(blocker.targetIndex) && blocker.targetIndex < Number.MAX_SAFE_INTEGER ? `${t('diagnostic.target')} ${blocker.targetIndex + 1}` : '',
+                Number.isSafeInteger(blocker.seq) ? `${t('diagnostic.seq')} ${blocker.seq}` : '',
+              ].filter(Boolean).join(' · ')
+              return jsx('li', { children: t(`blocker.${blocker.group}`) + (coordinates ? ` (${coordinates})` : '') }, index)
+            }) }) : null,
+            view.moreBlockers ? jsx('p', { className: 'dshdt-dialog-note', children: t('diagnostic.more') }) : null,
+            view.requiresReload ? jsx('p', { className: 'dshdt-dialog-note', children: t('diagnostic.reload') }) : null,
           ],
         }),
       })
@@ -1702,8 +1733,10 @@ window.__ModuleLoader__.load({
       react.useEffect(() => {
         if (snapshot === undefined) return undefined
         let scheduled = false
+        let disposed = false
         const run = () => {
           scheduled = false
+          if (disposed) return
           applyDom(snapshot, view, controller, t)
         }
         run()
@@ -1715,6 +1748,7 @@ window.__ModuleLoader__.load({
         })
         observer.observe(document.body, { childList: true, subtree: true })
         return () => {
+          disposed = true
           observer.disconnect()
         }
       }, [snapshot, view, controller, t])

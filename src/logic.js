@@ -72,10 +72,18 @@ export function foldSurface(events) {
  * @param event - raw session event.
  * @returns the message id, or undefined for an event without one.
  */
+// Plugin-injected context rows (memory recall snapshots) repeat the same id on
+// every re-injection and are never addressable targets, so their ids stay out
+// of the durable identity space entirely.
+const INJECT_SOURCE_KINDS = new Set(['dsh-session-kit-memory-context', 'dsh-session-kit-memory-eject', 'plugin:dsh-session-kit-memory-context', 'plugin:dsh-session-kit-memory-eject'])
+
 export function messageIdOf(event) {
   const data = event.data
   if (!data || typeof data !== 'object') return undefined
-  if (event.type === 'user/message') return typeof data.id === 'string' ? data.id : undefined
+  if (event.type === 'user/message') {
+    if (INJECT_SOURCE_KINDS.has(data.source?.kind)) return undefined
+    return typeof data.id === 'string' ? data.id : undefined
+  }
   if (event.type === 'assistant/message' || event.type === 'tool/result' || event.type === 'system/message') {
     const message = data.message
     return message && typeof message.id === 'string' ? message.id : undefined
@@ -503,7 +511,12 @@ export function planRange(events, surfaceNodes, request) {
       if (eventTurn !== turn) continue
       members.push(seq)
     }
-    if (members.length === 0) throw new PlanError('nothing-to-delete', 'the turn has no reply content left')
+    if (members.length === 0) {
+      if (mode === 'reply') {
+        return { mode, targetSeq, startSeq: targetSeq, endSeq: targetSeq, shadowed: [], foreign: [], turn, step: 0 }
+      }
+      throw new PlanError('nothing-to-delete', 'the turn has no reply content left')
+    }
     const memberSet = new Set(members)
     const startIdx = nodeIndex.get(members[0])
     const endIdx = nodeIndex.get(members[members.length - 1])
@@ -683,6 +696,13 @@ function resolveTargetSeq(events, surfaceNodes, request, mode) {
         targetSeq = seq
         break
       }
+    }
+    // A turn that failed before producing any surface reply has no node to
+    // bind to; its closing bracket is the address, and the window is the whole
+    // turn body minus the prompt.
+    if (targetSeq === undefined) {
+      const closing = events.find((event) => event.type === 'turn/end' && event.data?.turn === request.turn)
+      if (closing !== undefined) targetSeq = closing.seq
     }
   }
   return targetSeq
