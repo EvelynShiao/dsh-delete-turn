@@ -38,6 +38,16 @@ import { planDurableSelection } from './durable-selection.js'
 import { physicalFailure } from './physical-failure.js'
 import { createPhysicalWriter } from './physical-writer.js'
 
+/* 规划器拒绝里，这几类都是「它看不到，但磁盘上有」：值得按坐标重试。 */
+function isCoveredTarget(result) {
+  const codes = new Set((result?.blockers ?? []).map((b) => b?.code))
+  return codes.has('already-deleted') || codes.has('unproven-turn-boundary') ||
+    codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
+    codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
+    codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
+    codes.has('message-inbox-rewrite-required') || String(result?.reason ?? '').startsWith('excise:')
+}
+
 const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
 import { readFileSync } from 'node:fs'
 import { readFile, writeFile, rm, rename } from 'node:fs/promises'
@@ -1153,6 +1163,20 @@ export function apply(ctx, options = {}) {
               return planDurableSelection(events, nodes, body)
             })
             if (physical?.ok !== true) {
+              /* 规划器拒绝时按坐标重试一次：它对「被压缩摘要遮住的行」「机器注入行」
+                 这类目标过于保守，而这些行磁盘上确实存在。判定权交给切除引擎与宿主校验。 */
+              if (typeof physicalWriter.purge === 'function' && isCoveredTarget(physical)) {
+                const purged = await physicalWriter.purge(sessionId, body)
+                if (purged?.ok === true) {
+                  const removed = purged.stats?.removedRows
+                  const s = Number.isSafeInteger(removed) && removed >= 0 ? { stats: { removedRows: removed } } : {}
+                  sendJson(res, 200, { ok: true, physical: { ok: true, ...s }, via: 'coords' })
+                  return
+                }
+                const fallback = physicalFailure(purged)
+                sendJson(res, 409, { ok: false, code: fallback.code, error: fallback.code, details: fallback.details })
+                return
+              }
               const { code, details } = physicalFailure(physical)
               sendJson(res, 409, { ok: false, code, error: code, details })
               return

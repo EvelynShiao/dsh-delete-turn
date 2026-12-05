@@ -29,6 +29,7 @@ import { join } from 'node:path'
 import { zstdCompressSync, constants } from 'node:zlib'
 import { decodeSessionBuffer, encodeSessionBuffer, exciseSessionBuffer } from './vendor/excise.js'
 import { removedMessageIdentities, stageExcisionGuard } from './vendor/excision-guard.js'
+import { coordsOf } from './coords.js'
 
 const homeDir = () => process.env.DSH_HOME || join(homedir(), '.dsh')
 
@@ -412,6 +413,71 @@ async function physicallyExciseLive(ctx, sessionId, turns, { signal, strict = fa
   })
 }
 
+/* 按坐标删除：读盘 → 算范围 → 切除 → 重建校验 → 就地提交。不依赖规划器。 */
+async function physicallyPurgeCoords(ctx, sessionId, request, { signal } = {}) {
+  const agents = ctx.get('agents')
+  const sessions = ctx.get('sessions')
+  const persistence = ctx.get('sessionPersistence')
+  const agent = agents?.get?.(sessionId)
+  const live = sessions?.get?.(sessionId)
+  const handle = persistence?.tracker?.writers?.get?.(sessionId)
+  if (agent === undefined || live === undefined || handle === undefined) return { ok: false, reason: 'no-handle' }
+  const file = locateSessionFileFor(ctx, sessionId)
+  if (!file || !existsSync(file)) return { ok: false, reason: 'no-file' }
+  const initialLength = live.log?.length
+  const initialLast = live.log?.at(-1)
+
+  let candidate
+  let stats
+  let expectedInput
+  try {
+    const buf = expectedInput = readFileSync(file)
+    const decoded = decodeSessionBuffer(buf)
+    const rows = decoded.rows
+    if (rows.length !== initialLength || rows.some((event, i) => JSON.stringify(event) !== JSON.stringify(live.log[i]))) {
+      return { ok: false, reason: 'durable-snapshot-mismatch-or-inherited-prefix' }
+    }
+    const coords = coordsOf(rows, request)
+    if (coords.ok !== true) return { ok: false, reason: coords.reason }
+    const out = exciseSessionBuffer(buf, [], { exactSeqs: coords.seqs, renumberRemovedTurns: true })
+    stats = out.stats
+    candidate = { buf: out.buf }
+  } catch (error) {
+    return { ok: false, reason: 'excise: ' + String(error?.message ?? error) }
+  }
+
+  let rebuilt
+  let inheritedEventCount = 0
+  try {
+    const decoded = decodeSessionBuffer(candidate.buf)
+    if (repairReplacementSources(decoded.rows) > 0) {
+      candidate = { buf: encodeSessionBuffer(decoded.headerFrame, decoded.rows) }
+    }
+    const cutMarker = decoded.rows.findLastIndex((event) => event.type === 'session/end-seed' && event.data?.inherited)
+    inheritedEventCount = cutMarker >= 0 ? cutMarker : 0
+    rebuilt = validateExcisedArtifact(decoded, inheritedEventCount)
+    const tail = rebuilt.log.at(-1)
+    if (rebuilt.log.length === decoded.rows.length + 1 && tail?.seq === decoded.rows.length &&
+        tail.type === 'session/end-seed' && tail.surfaceOp === undefined &&
+        tail.data && Object.keys(tail.data).length === 0) {
+      rebuilt.log.pop()
+    }
+    if (rebuilt.log.length !== decoded.rows.length ||
+        rebuilt.log.some((event, i) => JSON.stringify(event) !== JSON.stringify(decoded.rows[i]))) {
+      throw new Error('native restore changed the purge candidate')
+    }
+  } catch (error) {
+    exciseLog('purge-rebuild failed ' + sessionId + ': ' + String(error?.message ?? error))
+    return { ok: false, reason: 'rebuild: ' + String(error?.message ?? error) }
+  }
+
+  return commitInPlace(ctx, {
+    sessionId, file, out: candidate.buf, stats, expectedInput, live, handle, agent, rebuilt,
+    initialLength, initialLast, signal, strict: true, idle: false, inheritedEventCount,
+    logLabel: 'purge ' + sessionId + ': ' + JSON.stringify(request),
+  })
+}
+
 /**
  * Commit a validated candidate log in place and move every in-memory witness
  * onto it: file first (verified, auto-restored on failure), then the live
@@ -778,6 +844,27 @@ async function truncateFromTurnLive(ctx, sessionId, fromTurn, { signal } = {}) {
 export function createPhysicalWriter(ctx) {
   return {
     version: 1,
+    /**
+     * 按坐标删除：不经过规划器，范围由 coordsOf 算出，成败交给切除引擎与宿主校验。
+     *
+     * @param sessionId - live session id.
+     * @param request - `{ mode, seq?, turn?, step? }`.
+     */
+    async purge(sessionId, request) {
+      const sessions = ctx.get('sessions')
+      const agents = ctx.get('agents')
+      const session = sessions?.get?.(sessionId)
+      const agent = agents?.get?.(sessionId)
+      if (!session || agent?.session !== session || typeof agent.runMaintenance !== 'function') return { ok: false, reason: 'session-not-active' }
+      if (agent.status !== 'idle' || agent.phase?.kind !== 'idle' || hasInboxPending(agent)) return { ok: false, reason: 'session-busy' }
+      return agent.runMaintenance(async (signal) => {
+        const events = sessionEvents(session)
+        if (await sessions.flush(session) !== true) return { ok: false, reason: 'history-not-durable' }
+        const current = sessionEvents(session)
+        if (current.length !== events.length || current.at(-1) !== events.at(-1) || hasInboxPending(agent)) return { ok: false, reason: 'session-changed' }
+        return physicallyPurgeCoords(ctx, sessionId, request, { signal })
+      })
+    },
     async exact(sessionId, planner) {
       const sessions = ctx.get('sessions')
       const agents = ctx.get('agents')
