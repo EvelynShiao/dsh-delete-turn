@@ -598,7 +598,28 @@ export function buildPrefixCandidate(decoded, fromTurn) {
     carried += 1
   }
   const cut = next.findLastIndex((event) => event.type === 'session/end-seed' && event.data?.inherited)
-  return { ok: true, rows: next, empty: false, boundary, carried, cut, dropped: rows.length - next.length }
+  /* A turn carries its own queue consumption (`agent/inbox/spliced` with
+     removedCount): the row says "this prompt already left the queue". Removing
+     the turn deletes that row too, so the host stops knowing the entry was
+     consumed and replays it as a brand new turn - the deleted prompt comes back
+     from the dead. Re-record the consumption at the new tail. */
+  const consumedByTarget = new Map()
+  for (const event of drop) {
+    if (event.type !== 'agent/inbox/spliced') continue
+    const count = Number(event.data?.removedCount)
+    if (!Number.isSafeInteger(count) || count <= 0) continue
+    const target = typeof event.data?.target === 'string' && event.data.target !== '' ? event.data.target : 'next-turn'
+    consumedByTarget.set(target, (consumedByTarget.get(target) ?? 0) + count)
+  }
+  let inboxCarried = 0
+  let stamp = Number(next.at(-1)?.time)
+  if (!Number.isSafeInteger(stamp)) stamp = Date.now()
+  for (const [target, removedCount] of consumedByTarget) {
+    stamp += 1
+    next.push({ type: 'agent/inbox/spliced', seq: next.length, time: stamp, data: { target, start: 0, removedCount, inserted: [] } })
+    inboxCarried += 1
+  }
+  return { ok: true, rows: next, empty: false, boundary, carried, inboxCarried, cut, dropped: rows.length - next.length }
 }
 
 /* In-place truncation: keep the prefix that ends before `fromTurn` and erase
@@ -653,6 +674,7 @@ async function truncateFromTurnLive(ctx, sessionId, fromTurn, { signal } = {}) {
       buf: encodeSessionBuffer(headerFrame, built.rows),
       stats: { removedRows: built.dropped, removedTurns: [], fromTurn: wanted, rowsBefore: rows.length, rowsAfter: built.rows.length },
       carried: built.carried,
+      inboxCarried: built.inboxCarried ?? 0,
     }
   } catch (error) {
     return { ok: false, reason: `truncate: ${error?.message ?? error}` }
@@ -702,7 +724,7 @@ async function truncateFromTurnLive(ctx, sessionId, fromTurn, { signal } = {}) {
     strict: true,
     idle: false,
     inheritedEventCount,
-    logLabel: `truncate ${sessionId}: from turn ${wanted}${candidate.carried ? ` (carried ${candidate.carried} meta)` : ''}`,
+    logLabel: `truncate ${sessionId}: from turn ${wanted}${candidate.carried ? ` (carried ${candidate.carried} meta)` : ''}${candidate.inboxCarried ? ` (requeued ${candidate.inboxCarried} consume)` : ''}`,
   })
 }
 

@@ -130,3 +130,30 @@ test('carried metadata never brings a surface op or a source list with it', () =
   assert.equal(carried.sourceEventSeqs, undefined)
   assert.equal(carried.seq, 2)
 })
+test('a queue consumption inside the removed range is re-recorded at the new tail', () => {
+  // Without this the host forgets the prompt was already consumed and replays
+  // it as a new turn: the deleted message comes back.
+  const rows = [
+    ev(0, 'turn/start', { turn: 1 }),
+    ev(1, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'p1' }] }),
+    ev(2, 'turn/end', { reason: 'completed' }),
+    ev(3, 'turn/start', { turn: 2 }),
+    ev(4, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 2, inserted: [] }),
+    ev(5, 'turn/end', { reason: 'completed' }),
+  ]
+  const built = buildPrefixCandidate({ header: { id: 'session-q', isSeeded: false }, rows }, 2)
+  assert.equal(built.ok, true)
+  assert.equal(built.inboxCarried, 1)
+  assert.equal(built.rows.length, 4)
+  const last = built.rows.at(-1)
+  assert.equal(last.type, 'agent/inbox/spliced')
+  assert.deepEqual(last.data, { target: 'next-turn', start: 0, removedCount: 2, inserted: [] })
+  assert.equal(last.seq, built.rows.length - 1)
+  assert.ok(Number.isSafeInteger(last.time))
+})
+
+test('no queue row means no extra event', () => {
+  const built = buildPrefixCandidate(decoded, 2)
+  assert.equal(built.inboxCarried, 0)
+  assert.ok(built.rows.every((e) => e.type !== 'agent/inbox/spliced'))
+})
