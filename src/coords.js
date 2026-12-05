@@ -90,7 +90,12 @@ export function coordsOf(rows, request) {
       if (e.type === 'step/end' && e.data?.turn === turn && e.data?.step === step && e.seq >= seq) { end = e.seq; break }
     }
     if (start < 0 || end < start) return { ok: false, reason: 'unproven-step-boundary' }
-    for (let s = start; s <= end; s += 1) seqs.add(s)
+    for (let s = start; s <= end; s += 1) {
+      const e = rows[s]
+      // 请求头/上下文留在该步外面：retry 行要靠它对应 provider（宿主逐条校验）。
+      if (e !== undefined && (e.type === 'request/header' || e.type === 'request/context')) continue
+      seqs.add(s)
+    }
   } else {
     return { ok: false, reason: 'no-targets' }
   }

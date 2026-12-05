@@ -308,6 +308,45 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
       if (!e || !allowed.has(e.type)) throw new Error('exact selection would remove additional context or inbox events');
     }
   }
+  /* 载体级联（exact 模式）：替换载体的窗口里若整段被删，载体本身也一起删；
+     只删了一部分就把窗口收缩到仍然存活的节点上，绝不能吸附到受保护的系统头
+     （门禁 shadowHead 会直接拒）。 */
+  if (exact) {
+    const surv = (s) => !removeSeqs.has(s)
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const e of rows) {
+        const op = e.surfaceOp
+        if (!op || typeof op !== 'object' || op.op !== 'replace') continue
+        if (removeSeqs.has(e.seq)) continue
+        const lo = Number.isSafeInteger(op.startSeq) ? op.startSeq : -1
+        const hi = Number.isSafeInteger(op.endSeq) ? op.endSeq : -1
+        if (lo < 0 || hi < lo) continue
+        let touched = false
+        let allGone = true
+        for (let s = lo; s <= hi; s += 1) {
+          if (removeSeqs.has(s)) touched = true
+          else allGone = false
+        }
+        if (!touched) continue
+        if (allGone) { removeSeqs.add(e.seq); grew = true }
+      }
+    }
+    let headSeq = -1
+    for (const e of rows) { if (e.type === 'system/message' && e.surfaceOp === 'append') { headSeq = e.seq; break } }
+    for (const e of rows) {
+      const op = e.surfaceOp
+      if (!op || typeof op !== 'object' || op.op !== 'replace' || removeSeqs.has(e.seq)) continue
+      if (surv(op.startSeq) && surv(op.endSeq)) continue
+      let lo = -1
+      let hi = -1
+      for (let s = op.startSeq; s <= op.endSeq; s += 1) { if (surv(s) && s !== headSeq) { if (lo < 0) lo = s; hi = s } }
+      if (lo >= 0 && hi >= lo) e.surfaceOp = { ...op, startSeq: lo, endSeq: hi }
+      else removeSeqs.add(e.seq)
+    }
+  }
+
   const kept = rows.filter((e) => !removeSeqs.has(e.seq));
 
   /* 1.6) 队列守恒：输出里任何一次消费都不得超出此前的插入（否则引用空队列），
@@ -610,6 +649,27 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
     if (drop.size) {
       for (let i = out.length - 1; i >= 0; i -= 1) if (drop.has(out[i].seq)) out.splice(i, 1)
       out.forEach((e, n) => { e.seq = n })
+    }
+  }
+
+  /* 删掉中间某一步之后，该轮剩下的步骤要按出现顺序重新编号 1..n：
+     宿主与门禁都要求轮内 step 连续（step/start(3≠2) 这类错误）。 */
+  {
+    const byTurn = new Map()
+    for (const e of out) {
+      if (e.type !== 'step/start' || !Number.isSafeInteger(e.data?.turn)) continue
+      const t = e.data.turn
+      if (!byTurn.has(t)) byTurn.set(t, new Map())
+      const map = byTurn.get(t)
+      if (!map.has(e.data.step)) map.set(e.data.step, map.size + 1)
+    }
+    for (const e of out) {
+      const d = e.data
+      if (!d || !Number.isSafeInteger(d.turn) || !Number.isSafeInteger(d.step)) continue
+      const map = byTurn.get(d.turn)
+      if (map === undefined) continue
+      const next = map.get(d.step)
+      if (next !== undefined && next !== d.step) d.step = next
     }
   }
 

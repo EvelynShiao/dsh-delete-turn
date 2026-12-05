@@ -45,7 +45,8 @@ function isCoveredTarget(result) {
     codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
     codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
     codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
-    codes.has('message-inbox-rewrite-required') || String(result?.reason ?? '').startsWith('excise:')
+    codes.has('message-inbox-rewrite-required') || String(result?.reason ?? '').startsWith('excise:') ||
+    String(result?.reason ?? '').includes('llm/retry')
 }
 
 const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
