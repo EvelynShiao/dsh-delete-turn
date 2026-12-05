@@ -93,7 +93,11 @@ test('reply removes the turn body and keeps only the human prompts', () => {
   const events = withJobs()
   const result = settle(events, 'reply', 'answer')
   assert.equal(result.ok, true, JSON.stringify(result.blockers))
-  const keep = new Set([2, 3])
+  // The system message is this session's protected head (first surface event),
+  // and the host refuses a log where the head has no step bracket or a step has
+  // no open turn. So the head's own bracket - turn/start, step/start, the head,
+  // step/end, turn/end - stays; everything else of the turn goes.
+  const keep = new Set([0, 1, 2, 3, 13, 18])
   for (let s = 0; s < events.length; s += 1) {
     if (!keep.has(s)) assert.ok(result.removeSeqs.includes(s), `expected seq ${s} (${events[s].type}) removed`)
   }

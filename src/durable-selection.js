@@ -526,6 +526,24 @@ export function planDurableSelection(events, surfaceNodes, request) {
           if (owned.type === 'system/message' || owned.type === 'developer/message') continue
           scope.add(s)
         }
+        /* A system/developer message lives inside a step bracket and the host
+           refuses a log where it has none (`requireStep@system/message`). When
+           the reply deletion takes the step brackets (the prompt stays, every
+           step goes), these injections have to leave with their bracket - they
+           are re-issued on the next request anyway. The exception is the
+           session's protected head: removing the very first surface event is
+           refused by the same gate. */
+        if (!step) {
+          for (let s = span.start; s <= span.end; s += 1) {
+            const owned = events[s]
+            if (!owned || (owned.type !== 'system/message' && owned.type !== 'developer/message')) continue
+            if (!isSeq(owned.data?.step)) continue
+            const bracket = index.steps.get(`${owned.data?.turn}:${owned.data.step}`)
+            if (!bracket || !scope.has(bracket.start)) continue
+            if (s === folded.nodes[0]) continue
+            scope.add(s)
+          }
+        }
         if (!step) {
           // Inbox inserts live before the turn; a consumed insert whose consume
           // left with the turn must leave too, or the queue gate aborts.
@@ -590,6 +608,32 @@ export function planDurableSelection(events, surfaceNodes, request) {
             scope.add(seq)
           } else if (!RETAIN_IN_SETTLEMENT.has(type) && !isRetainedSessionMetadata(e)) {
             at('unproven-settlement-event', { seq, type })
+          }
+        }
+        /* The session's protected head can never leave: the host refuses a log
+           whose first surface event is not a system message, and the same gate
+           refuses a system message with no step bracket. A single-turn session
+           hits both at once (its head sits in the turn's only step), so the
+           bracket of the head's step stays even though the reply body goes. */
+        if (!step) {
+          const headSeq = folded.nodes[0]
+          const head = headSeq === undefined ? undefined : events[headSeq]
+          if (head !== undefined && (head.type === 'system/message' || head.type === 'developer/message') && isSeq(head.data?.step)) {
+            const bracket = index.steps.get(`${head.data?.turn}:${head.data.step}`)
+            if (bracket !== undefined) {
+              scope.delete(bracket.start)
+              scope.delete(bracket.end)
+              for (let s = bracket.start; s <= bracket.end; s += 1) {
+                const inside = events[s]
+                if (inside !== undefined && (inside.type === 'system/message' || inside.type === 'developer/message')) scope.delete(s)
+              }
+              /* A kept step needs its turn: a step/start with no open turn is
+                 just as invalid as a step-less system message. */
+              if (head.data?.turn === plan.turn) {
+                scope.delete(span.start)
+                scope.delete(span.end)
+              }
+            }
           }
         }
         const touchedSteps = new Set()
