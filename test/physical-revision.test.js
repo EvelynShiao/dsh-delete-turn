@@ -31,14 +31,16 @@ test('state recaptures a coherent live snapshot after a cold read; exact still r
       return { events: rows.slice(0, 3) }
     } },
     webServer: { register(route) { routes.set(route.path, route.handler) } },
-    sessionPhysicalExcision: { version: 1, async exact(sessionId, planner) {
-      assert.equal(sessionId, id)
-      const plan = planner(live.snapshotEvents(), live.surface.nodes)
-      removed = plan.removeSeqs
-      return { ok: plan.ok }
-    } },
   }
-  apply({ get: (key) => services[key], effect: (register) => register() })
+  // The writer is local now; the HTTP route is exercised through the apply()
+  // test seam instead of a ctx service.
+  const physicalWriter = { version: 1, async exact(sessionId, planner) {
+    assert.equal(sessionId, id)
+    const plan = planner(live.snapshotEvents(), live.surface.nodes)
+    removed = plan.removeSeqs
+    return { ok: plan.ok }
+  } }
+  apply({ get: (key) => services[key], effect: (register) => register() }, { physicalWriter })
   async function call(route, method, body) {
     const req = Object.assign(Readable.from(body ? [JSON.stringify(body)] : []), {
       method, url: `/dsh-delete-turn/${route}?sessionId=${id}`,
@@ -68,12 +70,12 @@ test('physical HTTP failures expose only bounded diagnostics and preserve commit
   let result
   const services = {
     webServer: { register(route) { routes.set(route.path, route.handler) } },
-    sessionPhysicalExcision: { version: 1, async exact() {
-      if (result instanceof Error) throw result
-      return result
-    } },
   }
-  apply({ get: (key) => services[key], effect: (register) => register() })
+  const physicalWriter = { version: 1, async exact() {
+    if (result instanceof Error) throw result
+    return result
+  } }
+  apply({ get: (key) => services[key], effect: (register) => register() }, { physicalWriter })
   async function call(value) {
     result = value
     const req = Object.assign(Readable.from([JSON.stringify({ sessionId: id, revision: 'a'.repeat(64), ...target })]), {

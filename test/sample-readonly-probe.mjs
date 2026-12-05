@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { decodeSessionBuffer, exciseSessionBuffer } from '../../dsh-session-kit/lib/excise.js'
+import { decodeSessionBuffer, exciseSessionBuffer } from '../src/vendor/excise.js'
 import { foldSurface } from '../src/logic.js'
 import { planDurableSelection } from '../src/durable-selection.js'
 const [file, rawSeq] = process.argv.slice(2)

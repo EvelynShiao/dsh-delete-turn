@@ -101,7 +101,7 @@ test('SK exact writer and installed v4 restore remove the native queued payload 
   assert.ok(install)
   const resolve = createRequire(join(install, 'package.json')).resolve
   const [{ exciseSessionBuffer, encodeSessionBuffer, decodeSessionBuffer }, { Session, KNOWN_SESSION_EVENT_TYPES }, { restoreReleasedV4Artifact }] = await Promise.all([
-    import('../../dsh-session-kit/lib/excise.js'),
+    import('../src/vendor/excise.js'),
     import(pathToFileURL(resolve('@deepseek-ai/dsh-session')).href),
     import(pathToFileURL(resolve('@deepseek-ai/dsh-session-format-v3-to-v4')).href),
   ])

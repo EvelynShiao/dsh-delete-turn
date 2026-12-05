@@ -99,14 +99,17 @@ window.__ModuleLoader__.load({
     const zh = {
       'action.tooltip.message': '删除这条消息',
       'action.tooltip.turn': '删除这一轮',
+      'action.tooltip.suffix': '删除这一轮及之后',
       'action.tooltip.step': '删除这一步',
       'action.tooltip.reply': '删除这条回复',
       'dialog.title.message': '删除这条消息？',
       'dialog.title.turn': '删除这一轮？',
+      'dialog.title.suffix': '删除这一轮及之后？',
       'dialog.title.step': '删除这一步？',
       'dialog.title.reply': '删除这条回复？',
       'dialog.desc.message': '只删除这条消息，不删除整轮。',
       'dialog.desc.turn': '这一轮（含你的提问、注入上下文、全部回复与工具结果）将从模型上下文中移除；它之后的轮次原样保留，在对话视图里直接接上来。正文随后物理擦除。',
+      'dialog.desc.suffix': '从这一轮开始到会话末尾的全部内容（提问、注入上下文、回复与工具结果）将从模型上下文中移除，并物理擦除；它之前的轮次原样保留。',
       'dialog.desc.step': '这一步的回复与它请求的工具结果将一并从模型上下文中移除，同一回合的其它步骤保留。正文随后物理擦除。',
       'dialog.desc.reply': '这条回复连同它的思考、工具调用与注入上下文将从模型上下文中移除，你的提问会保留。正文随后物理擦除。',
       'dialog.note': '成功后，目标事件会从本机会话日志移除，不留删除占位符。',
@@ -117,6 +120,7 @@ window.__ModuleLoader__.load({
       'dialog.confirm': '删除',
       'dialog.confirm.message': '只删这条消息',
       'dialog.confirm.turn': '删除整轮',
+      'dialog.confirm.suffix': '删除此轮及之后',
       'dialog.pending': '删除中…',
       'dialog.retry': '重试',
       'dialog.title.batch': '删除选中的内容？',
@@ -176,14 +180,17 @@ window.__ModuleLoader__.load({
     const en = {
       'action.tooltip.message': 'Delete this message',
       'action.tooltip.turn': 'Delete this turn',
+      'action.tooltip.suffix': 'Delete this turn and everything after',
       'action.tooltip.step': 'Delete this step',
       'action.tooltip.reply': 'Delete this reply',
       'dialog.title.message': 'Delete this message?',
       'dialog.title.turn': 'Delete this turn?',
+      'dialog.title.suffix': 'Delete this turn and everything after?',
       'dialog.title.step': 'Delete this step?',
       'dialog.title.reply': 'Delete this reply?',
       'dialog.desc.message': 'Delete only this message, not the whole turn.',
       'dialog.desc.turn': 'This turn (your prompt, injected context, every reply step and tool result) leaves the model context. Later turns stay exactly where they are and simply move up in the transcript. Payloads are physically erased afterwards.',
+      'dialog.desc.suffix': 'This turn and every later one (prompts, injected context, replies and tool results up to the end of the session) leave the model context and are physically erased. Earlier turns stay exactly as they are.',
       'dialog.desc.step': 'This step and the tool results it requested leave the model context together; other steps in the same turn stay. Payloads are physically erased afterwards.',
       'dialog.desc.reply': 'This reply leaves the model context together with its reasoning, tool calls and injected context; your prompt stays. Payloads are physically erased afterwards.',
       'dialog.note': 'On success, the selected events are removed from the local session log without a deletion placeholder.',
@@ -194,6 +201,7 @@ window.__ModuleLoader__.load({
       'dialog.confirm': 'Delete',
       'dialog.confirm.message': 'Delete only this message',
       'dialog.confirm.turn': 'Delete whole turn',
+      'dialog.confirm.suffix': 'Delete from here to the end',
       'dialog.pending': 'Deleting...',
       'dialog.retry': 'Retry',
       'dialog.title.batch': 'Delete the selected items?',
@@ -281,6 +289,15 @@ window.__ModuleLoader__.load({
       '.dshdt-turn:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
       '.dshdt-turn:disabled{cursor:default;opacity:.4}',
       '.dshdt-turn svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
+      // The third row action: this turn AND everything after it. Same host, same
+      // adoption rule, own class - and its own row attribute, because it only
+      // ever appears where a turn delete is already possible.
+      '.dshdt-suffix{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:none;align-items:center;justify-content:center;border:none;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
+      '[data-dshdt-suffix="1"] .dshdt-suffix{display:inline-flex}',
+      '.dshdt-suffix:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-state-error-primary,#d54941)}',
+      '.dshdt-suffix:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
+      '.dshdt-suffix:disabled{cursor:default;opacity:.4}',
+      '.dshdt-suffix svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
       '[data-dshdt-no-target="1"] .dshdt-action{display:none!important}',
       // In multi-select the toggle is a badge pinned to the row itself: the
       // action strip of a message row only exists while the pointer is on it,
@@ -294,10 +311,10 @@ window.__ModuleLoader__.load({
       '.dshdt-check svg{width:13px;height:13px}',
       '.dshdt-checked .dshdt-check{color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
       '.dshdt-checked{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:-2px;border-radius:14px}',
-      '.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-action,.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-turn{display:none!important}',
+      '.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-action,.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-turn,.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-suffix{display:none!important}',
       '.dshdt-action-host[data-dshdt-badge-only="1"]{pointer-events:none}',
       '.dshdt-action-host[data-dshdt-badge-only="1"]>.dshdt-check{pointer-events:auto}',
-      '.dshdt-select-on .dshdt-action,.dshdt-select-on .dshdt-turn{display:none!important}',
+      '.dshdt-select-on .dshdt-action,.dshdt-select-on .dshdt-turn,.dshdt-select-on .dshdt-suffix{display:none!important}',
       // The header entry sits among the Session utilities: the same 32px pill
       // the official utilities use, icon-only to stay compact.
       '.dshdt-header-select{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:32px;height:32px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.24));border-radius:18px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family,inherit);font-size:13px;line-height:20px;cursor:pointer;transition:background-color .12s,color .12s,border-color .12s}',
@@ -356,6 +373,17 @@ window.__ModuleLoader__.load({
     const TURN_ICON_MARKUP =
       '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
       TURN_ICON_PATHS.map(
+        (d) =>
+          '<path d="' + d + '" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
+      ).join('') +
+      '</svg>'
+
+    // Suffix glyph: an arrow falling onto a baseline - "this point and
+    // everything below it goes".
+    const SUFFIX_ICON_PATHS = ['M3.2 13.2h9.6', 'M8 2.8v6.4', 'M5.4 6.8L8 9.4l2.6-2.6']
+    const SUFFIX_ICON_MARKUP =
+      '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      SUFFIX_ICON_PATHS.map(
         (d) =>
           '<path d="' + d + '" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>',
       ).join('') +
@@ -682,11 +710,16 @@ window.__ModuleLoader__.load({
         if (this.view.requiresReload) return { failure: this.view.failure }
         if (typeof body.revision !== 'string' || body.revision !== this.view.physicalRevision) return this.staleSelection()
         this.publish({ pending: true, failure: null, blockers: [], moreBlockers: false })
+        // `suffix` is the only mode that never addresses events: it names the
+        // turn whose start is the cut point, and the host truncates from there.
+        const suffix = body.mode === 'suffix'
         try {
-          const res = await fetch(`${ROUTE_PREFIX}/delete-physical`, {
+          const res = await fetch(`${ROUTE_PREFIX}${suffix ? '/delete-suffix' : '/delete-physical'}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ...body, sessionId: this.sessionId }),
+            body: JSON.stringify(suffix
+              ? { sessionId: this.sessionId, revision: body.revision, turn: body.turn }
+              : { ...body, sessionId: this.sessionId }),
           })
           const data = await res.json().catch(() => ({}))
           if (!res.ok) return this.reportPhysicalFailure(data)
@@ -706,8 +739,9 @@ window.__ModuleLoader__.load({
           this.publish({ dialog: body.targets ? { mode: 'batch' } : body })
           return this.reloadFailure('view-reload-failed')
         }
+        this.publish({ pending: true })
+        await this.load(true)
         this.publish({ pending: false })
-        void this.load(true)
         return { failure: null }
       }
 
@@ -947,6 +981,7 @@ window.__ModuleLoader__.load({
     // with fresh module state over the very same page.
     const HOST_MARK = 'data-dshdt-action-host'
     const TURN_CLASS = 'dshdt-turn'
+    const SUFFIX_CLASS = 'dshdt-suffix'
     const THINK_MARK = 'data-dshdt-think-action'
     const HOST_CLASS = 'dshdt-action-host'
     const THINK_CLASS = 'dshdt-think-action'
@@ -1005,6 +1040,21 @@ window.__ModuleLoader__.load({
           host.appendChild(turn)
         }
       }
+      // The third action rides in the same host under its own class: this turn
+      // AND every later one. Its row attribute keeps it hidden wherever the
+      // turn delete is not offered, so it can never promise a wider delete the
+      // host would refuse.
+      let suffix = null
+      if (kind !== 'think') {
+        suffix = host.querySelector('.' + SUFFIX_CLASS)
+        if (suffix === null) {
+          suffix = document.createElement('button')
+          suffix.type = 'button'
+          suffix.className = SUFFIX_CLASS + ' dshdt-row-action'
+          suffix.innerHTML = SUFFIX_ICON_MARKUP
+          host.appendChild(suffix)
+        }
+      }
       // The multi-select checkbox rides in the same host (same namespace, same
       // adoption rule); it is only ever VISIBLE while the mode is on.
       let check = null
@@ -1018,7 +1068,7 @@ window.__ModuleLoader__.load({
           host.appendChild(check)
         }
       }
-      return { host, button, turn, check }
+      return { host, button, turn, suffix, check }
     }
 
     // Drop every node this plugin injected. Matched through this plugin's own
@@ -1130,7 +1180,7 @@ window.__ModuleLoader__.load({
         entry = adoptHost(findOwnedHost(row, false), 'row')
         rowActions.set(row, entry)
       }
-      const { host, button, turn, check } = entry
+      const { host, button, turn, suffix, check } = entry
       if (badgeOnly) host.dataset.dshdtBadgeOnly = '1'
       else delete host.dataset.dshdtBadgeOnly
       if (button.getAttribute('aria-label') !== label) {
@@ -1160,6 +1210,23 @@ window.__ModuleLoader__.load({
                 event.preventDefault()
                 event.stopPropagation()
                 controller.trigger(turnTarget, view.physicalRevision)
+              }
+      }
+      // The wider action: this turn and everything after it. Same row, same
+      // gates as the turn delete; the turn number is the only address it needs.
+      if (!badgeOnly && suffix !== null && suffix !== undefined) {
+        const suffixLabel = t('action.tooltip.suffix')
+        if (suffix.getAttribute('aria-label') !== suffixLabel) {
+          suffix.setAttribute('aria-label', suffixLabel)
+          suffix.setAttribute('title', suffixLabel)
+        }
+        suffix.onclick =
+          turnTarget === null || turnTarget === undefined || typeof turnTarget.turn !== 'number'
+            ? null
+            : (event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                controller.trigger({ mode: 'suffix', turn: turnTarget.turn, label: 'suffix' }, view.physicalRevision)
               }
       }
       // Multi-select: the same host carries the toggle. Outside selection mode
@@ -1436,6 +1503,8 @@ window.__ModuleLoader__.load({
         }
         if (deletable && target !== null && turnTarget !== null) row.dataset.dshdtTurn = '1'
         else delete row.dataset.dshdtTurn
+        if (deletable && target !== null && turnTarget !== null) row.dataset.dshdtSuffix = '1'
+        else delete row.dataset.dshdtSuffix
         if (!hidden && covered && !rowDeletable(node, seqs, view)) row.dataset.dshdtNoTarget = '1'
         else delete row.dataset.dshdtNoTarget
       }
@@ -1656,7 +1725,7 @@ window.__ModuleLoader__.load({
       const failure = view.failure
       const cannotRetry = failure !== null && !['physical-busy', 'physical-not-durable'].includes(failure)
       const closeLabel = t(cannotRetry ? 'dialog.close' : 'dialog.cancel')
-      const confirmLabel = mode === 'message' || mode === 'turn' ? `dialog.confirm.${mode}` : 'dialog.confirm'
+      const confirmLabel = mode === 'message' || mode === 'turn' || mode === 'suffix' ? `dialog.confirm.${mode}` : 'dialog.confirm'
       return jsx(primitives.Modal, {
         open: target !== null,
         title: t(`dialog.title.${mode}`),

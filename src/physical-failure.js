@@ -49,6 +49,9 @@ export function physicalFailure(result) {
   if (typeof raw === 'string') {
     if (raw.startsWith('excise: ')) reason = 'excise-failed'
     if (raw.startsWith('rebuild: ')) reason = 'rebuild-failed'
+    // The suffix route names the missing turn in its reason; to the browser
+    // half it is the same fact as a vanished selection.
+    if (raw.startsWith('no-such-turn:')) reason = 'exact-turns-changed'
     // Legacy Session Kit combines proven non-writes and failed rollbacks here.
     if (raw.startsWith('write: ')) reason = 'write-unconfirmed'
   }

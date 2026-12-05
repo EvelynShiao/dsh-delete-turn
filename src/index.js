@@ -36,6 +36,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { planDurableSelection } from './durable-selection.js'
 import { physicalFailure } from './physical-failure.js'
+import { createPhysicalWriter } from './physical-writer.js'
 
 const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
 import { readFileSync } from 'node:fs'
@@ -1070,7 +1071,12 @@ function requireSessionId(value) {
 
 // --- plugin ------------------------------------------------------------------
 
-export function apply(ctx) {
+export function apply(ctx, options = {}) {
+  // The physical writer is owned by this plugin (src/physical-writer.js); the
+  // old `ctx.get('sessionPhysicalExcision')` handle from another plugin is gone.
+  // `options.physicalWriter` is a test seam only: production always builds the
+  // local writer from this context.
+  const physicalWriter = options.physicalWriter ?? createPhysicalWriter(ctx)
   const registerRoutes = (webServer, fiber) => {
     fiber.effect(() =>
       webServer.register({
@@ -1138,12 +1144,11 @@ export function apply(ctx) {
           try {
             if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid', 'expected a JSON object', { reason: 'invalid-request' })
             const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
-            const excision = ctx.get('sessionPhysicalExcision')
-            // The physical writer lives in dsh-session-kit; its absence means
-            // that plugin is disabled, failed to load, or an older build.
-            if (excision?.version !== 1 || typeof excision.exact !== 'function') throw new HttpError(409, 'physical-unavailable', 'physical excision service unavailable', { reason: 'service-unavailable', missing: 'dsh-session-kit' })
+            // Local exact writer (src/physical-writer.js). A missing writer can
+            // only mean a broken build, so keep the historical 409.
+            if (physicalWriter?.version !== 1 || typeof physicalWriter.exact !== 'function') throw new HttpError(409, 'physical-unavailable', 'physical excision service unavailable', { reason: 'service-unavailable' })
             if (typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) throw new HttpError(409, 'stale', 'missing exact history revision', { reason: 'missing-revision' })
-            const physical = await excision.exact(sessionId, (events, nodes) => {
+            const physical = await physicalWriter.exact(sessionId, (events, nodes) => {
               if (body.revision !== physicalRevision(events, nodes)) throw new HttpError(409, 'stale', 'the session changed before deletion', { reason: 'session-changed' })
               return planDurableSelection(events, nodes, body)
             })
@@ -1160,6 +1165,54 @@ export function apply(ctx) {
               sendJson(res, error.status, { ok: false, code: error.code, error: error.code, details: error.details ?? { reason: 'invalid-request' } })
             } else {
               // An exception from the service need not be pre-commit.
+              sendJson(res, 500, { ok: false, code: 'commit-unknown', error: 'commit-unknown', details: { reason: 'unexpected-failure' } })
+            }
+          }
+        },
+      }),
+    )
+    fiber.effect(() =>
+      webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/delete-suffix`,
+        handler: async (req, res) => {
+          if (!guard(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' })
+            return
+          }
+          let body = {}
+          try {
+            const raw = await readBody(req)
+            if (raw) body = JSON.parse(raw)
+          } catch {
+            sendJson(res, 400, { ok: false, code: 'invalid', error: 'malformed JSON body' })
+            return
+          }
+          try {
+            if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid', 'expected a JSON object', { reason: 'invalid-request' })
+            const sessionId = requireSessionId(typeof body.sessionId === 'string' ? body.sessionId.trim() : '')
+            // Same local writer as /delete-physical; a missing truncate can only
+            // mean a broken build, so keep the historical 409.
+            if (physicalWriter?.version !== 1 || typeof physicalWriter.truncate !== 'function') throw new HttpError(409, 'physical-unavailable', 'physical excision service unavailable', { reason: 'service-unavailable' })
+            if (typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) throw new HttpError(409, 'stale', 'missing exact history revision', { reason: 'missing-revision' })
+            const turn = Number(body.turn)
+            if (!Number.isSafeInteger(turn) || turn < 1) throw new HttpError(400, 'invalid', 'turn must be a positive integer', { reason: 'invalid-request' })
+            const physical = await physicalWriter.truncate(sessionId, turn, (events, nodes) => {
+              if (body.revision !== physicalRevision(events, nodes)) throw new HttpError(409, 'stale', 'the session changed before deletion', { reason: 'session-changed' })
+            })
+            if (physical?.ok !== true) {
+              const { code, details } = physicalFailure(physical)
+              sendJson(res, 409, { ok: false, code, error: code, details })
+              return
+            }
+            const removedRows = physical.stats?.removedRows
+            const stats = Number.isSafeInteger(removedRows) && removedRows >= 0 ? { stats: { removedRows } } : {}
+            sendJson(res, 200, { ok: true, physical: { ok: true, ...stats } })
+          } catch (error) {
+            if (error instanceof HttpError) {
+              sendJson(res, error.status, { ok: false, code: error.code, error: error.code, details: error.details ?? { reason: 'invalid-request' } })
+            } else {
               sendJson(res, 500, { ok: false, code: 'commit-unknown', error: 'commit-unknown', details: { reason: 'unexpected-failure' } })
             }
           }
