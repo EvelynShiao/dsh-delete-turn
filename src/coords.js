@@ -21,8 +21,10 @@ export function coordsOf(rows, request) {
   const turnEnds = rows.filter((e) => e.type === 'turn/end' && Number.isSafeInteger(e.data?.turn))
   const spanOf = (turn) => {
     const start = turnStarts.find((e) => e.data.turn === turn)
+    if (start === undefined) return null
     const end = turnEnds.find((e) => e.data.turn === turn)
-    return start === undefined || end === undefined ? null : { start: start.seq, end: end.seq }
+    // 未闭合轮（还在生成/被中断）：范围一直到日志末尾，删掉的正是残留的那半轮。
+    return { start: start.seq, end: end === undefined ? rows.length - 1 : end.seq }
   }
   const turnOfSeq = (seq) => {
     let turn
@@ -98,6 +100,45 @@ export function coordsOf(rows, request) {
     }
   } else {
     return { ok: false, reason: 'no-targets' }
+  }
+
+  /* 删掉 request/header 时，紧随其后的 llm/retry 行必须一起走：
+     宿主要求 retry 的 provider 与当前打开的 header 一致，落单的 retry 会让整份日志拒载。 */
+  {
+    const headers = []
+    for (const e of rows) if (e.type === 'request/header') headers.push(e.seq)
+    for (let i = 0; i < headers.length; i += 1) {
+      const h = headers[i]
+      if (!seqs.has(h)) continue
+      const next = i + 1 < headers.length ? headers[i + 1] : rows.length
+      for (let s = h + 1; s < next; s += 1) {
+        const e = rows[s]
+        if (e !== undefined && (e.type === 'llm/retry' || e.type === 'llm/retry-started')) seqs.add(s)
+      }
+    }
+  }
+
+  /* 受保护系统头（surface 首事件）无论如何都不能删，而且它所在的 step 与 turn
+     骨架也要跟着留下——否则宿主会报 no-system-head / requireStep。 */
+  {
+    const head = rows.find((e) => e.type === 'system/message' && e.surfaceOp === 'append')
+    if (head !== undefined && seqs.has(head.seq)) {
+      seqs.delete(head.seq)
+      const turn = head.data?.turn
+      const step = head.data?.step
+      if (Number.isSafeInteger(turn)) {
+        if (Number.isSafeInteger(step)) {
+          for (const e of rows) {
+            if (e.data?.turn !== turn || e.data?.step !== step) continue
+            if (e.type === 'step/start' || e.type === 'step/end' || e.type === 'system/message' || e.type === 'developer/message') seqs.delete(e.seq)
+          }
+        }
+        for (const e of rows) {
+          if (e.data?.turn !== turn) continue
+          if (e.type === 'turn/start' || e.type === 'turn/end') seqs.delete(e.seq)
+        }
+      }
+    }
   }
 
   if (seqs.size === 0) return { ok: false, reason: 'no-targets' }

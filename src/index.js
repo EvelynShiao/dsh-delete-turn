@@ -46,6 +46,7 @@ function isCoveredTarget(result) {
     codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
     codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
     codes.has('message-inbox-rewrite-required') || String(result?.reason ?? '').startsWith('excise:') ||
+    String(result?.reason ?? '').startsWith('rebuild:') ||
     String(result?.reason ?? '').includes('llm/retry')
 }
 
