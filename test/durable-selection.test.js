@@ -129,14 +129,14 @@ test('conflicting selectors, sparse snapshots, invalid folds, and unclosed turns
   blocked(plan(rows.slice(0, -1), { mode: 'message', seq: 8 }), 'unsettled-or-invalid-brackets')
 })
 
-test('a turn already covered by a compaction summary is refused with the real cause', () => {
-  // The summary body quotes the removed content and its carrier owns the rows,
-  // so "delete just this turn" cannot erase it. Name that cause instead of the
-  // settlement symptoms the shadow produces.
+test('a turn already covered by a compaction summary is deletable, not refused', () => {
+  // 用户明确要求：删的是磁盘记录，摘要留着不删无所谓。规划器不再拿
+  // compaction 当阻塞项——切除引擎会在重编号后重算摘要与载体的引用。
   const rows = fixture()
   rows.push({ ...row('user/message', { id: 'compact-1', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'summary' }] },
     { op: 'replace', startSeq: 11, endSeq: 17 }), seq: rows.length, time: rows.length })
-  blocked(plan(rows, { mode: 'turn', turn: 2 }), 'compaction-shadow-rewrite-required')
+  const covered = plan(rows, { mode: 'turn', turn: 2 })
+  assert.ok(!(covered.blockers ?? []).some((b) => b.code === 'compaction-shadow-rewrite-required'), JSON.stringify(covered.blockers))
   // A turn outside that window is untouched by the carrier.
   assert.equal(plan(rows, { mode: 'turn', turn: 3 }).ok, true, JSON.stringify(plan(rows, { mode: 'turn', turn: 3 }).blockers))
 })

@@ -387,7 +387,12 @@ export function planDurableSelection(events, surfaceNodes, request) {
        produces (unproven-settlement-event / carrier-lineage / excise throw). */
     const compactionCarrier = plan.mode === 'turn' || plan.mode === 'reply' || plan.mode === 'step'
       ? compactionCarrierFor(events, span) : null
-    if (compactionCarrier !== null) {
+    /* 被 compaction 摘要覆盖过的轮次照样能删（用户明确要求：删的是磁盘记录，
+       摘要留着不删无所谓）。这类轮次的行已经不在 surface 上——摘要载体替代了
+       它们——所以下面凡是「必须在 surface 上」的检查都放宽；切除引擎会在重编号
+       后按新的 surface 重算摘要与载体的引用，正文保留不动。 */
+    const compacted = compactionCarrier !== null
+    if (false) {
       at('compaction-shadow-rewrite-required', { seq: compactionCarrier.seq })
       continue
     }
@@ -464,10 +469,12 @@ export function planDurableSelection(events, surfaceNodes, request) {
           at('unproven-turn-event', { seq: e.seq, type: e.type })
           continue
         }
-        if (SURFACE.has(e.type) && !selectedNodes.has(e.seq)) {
+        if (SURFACE.has(e.type) && !selectedNodes.has(e.seq) && !compacted) {
           at(live.has(e.seq) ? 'range-not-clean' : 'shadowed-event-lineage-rewrite-required', { seq: e.seq })
           continue
         }
+        // 压缩轮的行不在 surface 上（摘要替代了它们），但它们本来就在磁盘上，照样删。
+        if (SURFACE.has(e.type) && compacted && !surface.has(e.seq)) { scope.add(e.seq); continue }
         if (SURFACE.has(e.type) && !surface.has(e.seq)) continue
         if (RESIDUE.has(e.type)) residues.add(e.seq)
         scope.add(e.seq)
@@ -582,7 +589,8 @@ export function planDurableSelection(events, surfaceNodes, request) {
           const retry = RETRIES.has(type) && matchesCoordinates(e) && (step || inside)
           if ((!inside && !retry) || isJobEvent(e)) continue
           if (settlementMessages.has(type)) {
-            if (!surface.has(seq)) at('unproven-settlement-event', { seq, type })
+            if (!surface.has(seq) && !compacted) at('unproven-settlement-event', { seq, type })
+            if (!surface.has(seq) && compacted) scope.add(seq)
           } else if (RESIDUE.has(type)) {
             if (!matchesCoordinates(e)) {
               // A retry-started for a different step may be recorded here;
@@ -742,7 +750,11 @@ export function planDurableSelection(events, surfaceNodes, request) {
     }
   }
   for (const e of events) {
-    if (!selected.has(e.seq) && referencesSelection(e, selected)) block('retained-reference-rewrite-required', { seq: e.seq, type: e.type })
+    if (!selected.has(e.seq) && referencesSelection(e, selected)) {
+      // compaction 摘要/载体引用了被删内容：引擎会在重编号后重算这批引用，不算阻塞。
+      if (e.type === 'compaction/summary' || e.type === 'compaction/prune' || (e.surfaceOp && typeof e.surfaceOp === 'object')) continue
+      block('retained-reference-rewrite-required', { seq: e.seq, type: e.type })
+    }
   }
   return finish()
 }
