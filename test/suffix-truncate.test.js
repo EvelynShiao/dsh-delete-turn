@@ -147,13 +147,64 @@ test('a queue consumption inside the removed range is re-recorded at the new tai
   assert.equal(built.rows.length, 4)
   const last = built.rows.at(-1)
   assert.equal(last.type, 'agent/inbox/spliced')
-  assert.deepEqual(last.data, { target: 'next-turn', start: 0, removedCount: 2, inserted: [] })
+  // Only the kept entry can be claimed: the removed range asked for 2 removals
+  // but the surviving queue held exactly one item.
+  assert.deepEqual(last.data, { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
   assert.equal(last.seq, built.rows.length - 1)
   assert.ok(Number.isSafeInteger(last.time))
+})
+
+test('a turn that queued and consumed its own prompt leaves no queue row behind', () => {
+  const rows = [
+    ev(0, 'turn/start', { turn: 1 }),
+    ev(1, 'turn/end', { reason: 'completed' }),
+    ev(2, 'turn/start', { turn: 2 }),
+    ev(3, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'p2' }] }),
+    ev(4, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+    ev(5, 'turn/end', { reason: 'completed' }),
+  ]
+  const built = buildPrefixCandidate({ header: { id: 'session-r', isSeeded: false }, rows }, 2)
+  assert.equal(built.ok, true)
+  assert.equal(built.inboxCarried, 0)
+  assert.ok(built.rows.every((e) => e.type !== 'agent/inbox/spliced'))
 })
 
 test('no queue row means no extra event', () => {
   const built = buildPrefixCandidate(decoded, 2)
   assert.equal(built.inboxCarried, 0)
   assert.ok(built.rows.every((e) => e.type !== 'agent/inbox/spliced'))
+})
+
+test('a consumption inside the kept prefix is not re-recorded', () => {
+  const rows = [
+    ev(0, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'p1' }] }),
+    ev(1, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+    ev(2, 'turn/start', { turn: 1 }),
+    ev(3, 'turn/end', { reason: 'completed' }),
+    ev(4, 'turn/start', { turn: 2 }),
+    ev(5, 'turn/end', { reason: 'completed' }),
+  ]
+  const built = buildPrefixCandidate({ header: { id: 'session-s2', isSeeded: false }, rows }, 2)
+  assert.equal(built.ok, true)
+  assert.equal(built.inboxCarried, 0)
+})
+
+test('a removed consume that ate a kept queue entry is re-recorded exactly once', () => {
+  // Real shape: both prompts were queued in the kept prefix; the removed turn is
+  // the one whose consume row drained the first of them.
+  const rows = [
+    ev(0, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'p1' }] }),
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'turn/end', { reason: 'completed' }),
+    ev(3, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'p2' }] }),
+    ev(4, 'turn/start', { turn: 2 }),
+    ev(5, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+    ev(6, 'turn/end', { reason: 'completed' }),
+  ]
+  const built = buildPrefixCandidate({ header: { id: 'session-s3', isSeeded: false }, rows }, 2)
+  assert.equal(built.ok, true)
+  assert.equal(built.inboxCarried, 1)
+  assert.deepEqual(built.rows.at(-1).data, { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  // One entry is still pending and must stay pending.
+  assert.equal(built.rows.filter((e) => e.type === 'agent/inbox/spliced' && e.data?.inserted?.length > 0).length, 2)
 })

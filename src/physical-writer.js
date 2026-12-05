@@ -602,24 +602,61 @@ export function buildPrefixCandidate(decoded, fromTurn) {
      removedCount): the row says "this prompt already left the queue". Removing
      the turn deletes that row too, so the host stops knowing the entry was
      consumed and replays it as a brand new turn - the deleted prompt comes back
-     from the dead. Re-record the consumption at the new tail. */
-  const consumedByTarget = new Map()
-  for (const event of drop) {
-    if (event.type !== 'agent/inbox/spliced') continue
-    const count = Number(event.data?.removedCount)
-    if (!Number.isSafeInteger(count) || count <= 0) continue
-    const target = typeof event.data?.target === 'string' && event.data.target !== '' ? event.data.target : 'next-turn'
-    consumedByTarget.set(target, (consumedByTarget.get(target) ?? 0) + count)
+     from the dead.
+     Only the consumption of entries that SURVIVE (the ones inserted by the kept
+     prefix) may be re-recorded: a turn that queued and consumed its own entry
+     must leave nothing behind, and claiming more removals than the kept queue
+     holds is what the host rejects as "invalid persisted inbox splice". So walk
+     the whole log as the FIFO the host sees and count the kept entries eaten. */
+  const inboxCarried = carryInboxConsumption(keep, drop, next)
+  return { ok: true, rows: next, empty: false, boundary, carried, inboxCarried, cut, dropped: rows.length - next.length }
+}
+
+const inboxTargetOf = (event) => (typeof event.data?.target === 'string' && event.data.target !== '' ? event.data.target : 'next-turn')
+const inboxInsertedOf = (event) => (event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted) ? event.data.inserted.length : 0)
+function inboxRemovedOf(event) {
+  if (event.type !== 'agent/inbox/spliced') return 0
+  const count = Number(event.data?.removedCount)
+  return Number.isSafeInteger(count) && count > 0 ? count : 0
+}
+
+/**
+ * Append one `agent/inbox/spliced` consumption row per target for the queued
+ * entries that the removed range consumed but that still exist in the kept
+ * prefix.
+ *
+ * @returns the number of re-recorded rows.
+ */
+function carryInboxConsumption(keep, drop, next) {
+  const pending = new Map()
+  const owed = new Map()
+  for (const list of [keep, drop]) {
+    const fromKept = list === keep
+    for (const event of list) {
+      if (event.type !== 'agent/inbox/spliced') continue
+      const target = inboxTargetOf(event)
+      const items = pending.get(target) ?? []
+      for (let i = 0; i < inboxInsertedOf(event); i += 1) items.push(fromKept)
+      let take = inboxRemovedOf(event)
+      while (take > 0 && items.length > 0) {
+        // A consumption in the KEPT prefix needs no re-recording: its own row
+        // survives. Only a removed consume that ate a surviving entry is owed.
+        if (!fromKept && items.shift() === true) owed.set(target, (owed.get(target) ?? 0) + 1)
+        else if (fromKept) items.shift()
+        take -= 1
+      }
+      pending.set(target, items)
+    }
   }
-  let inboxCarried = 0
+  let carried = 0
   let stamp = Number(next.at(-1)?.time)
   if (!Number.isSafeInteger(stamp)) stamp = Date.now()
-  for (const [target, removedCount] of consumedByTarget) {
+  for (const [target, removedCount] of owed) {
     stamp += 1
     next.push({ type: 'agent/inbox/spliced', seq: next.length, time: stamp, data: { target, start: 0, removedCount, inserted: [] } })
-    inboxCarried += 1
+    carried += 1
   }
-  return { ok: true, rows: next, empty: false, boundary, carried, inboxCarried, cut, dropped: rows.length - next.length }
+  return carried
 }
 
 /* In-place truncation: keep the prefix that ends before `fromTurn` and erase
