@@ -238,7 +238,12 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
       open = null;
     }
   }
-  if (open !== null) throw new Error("会话存在未闭合轮，拒绝切除");
+  // 未闭合轮只有在被切到范围里才算问题：尾部还在生成的轮次不影响删别的行。
+  if (open !== null) {
+    const openSeqs = []
+    for (let s = open.start; s < rows.length; s++) openSeqs.push(s)
+    if (openSeqs.some((s) => removeSeqs.has(s)) || (removeTurns.has(open.turn) && !exact)) throw new Error("会话存在未闭合轮，拒绝切除");
+  }
   const foundTurns = new Set();
   for (const e of rows) if (e.type === "turn/start" && removeTurns.has(e.data.turn)) foundTurns.add(e.data.turn);
   const missing = [...removeTurns].filter((t) => !foundTurns.has(t));
@@ -587,6 +592,27 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
     if (Array.isArray(e.sourceEventSeqs) && e.sourceEventSeqs.length === 0) delete e.sourceEventSeqs;
     if (Array.isArray(e.data?.sourceEventSeqs) && e.data.sourceEventSeqs.length === 0) delete e.data.sourceEventSeqs;
   }
+  /* 标题引用：messageSeqs 指向已删除的行时剔掉；title-llm-request 剔空就整条移除
+     （宿主硬要求它的 messageSeqs 精确代表现存消息）。 */
+  {
+    const liveSeq = new Set(out.map((e) => e.seq))
+    const drop = new Set()
+    for (const e of out) {
+      if (!Array.isArray(e.data?.messageSeqs)) continue
+      // 重映射可能已把它清空：宿主硬要求 title-llm-request 的 messageSeqs 非空。
+      if (e.type === 'session/title-llm-request' && e.data.messageSeqs.length === 0) { drop.add(e.seq); continue }
+      const keptSeqs = e.data.messageSeqs.filter((s) => liveSeq.has(s))
+      if (keptSeqs.length === e.data.messageSeqs.length) continue
+      if (e.type === 'session/title-llm-request' && keptSeqs.length === 0) { drop.add(e.seq); continue }
+      e.data.messageSeqs = keptSeqs
+      if (e.type === 'session/title' && keptSeqs.length === 0 && e.data.source?.kind !== 'user') drop.add(e.seq)
+    }
+    if (drop.size) {
+      for (let i = out.length - 1; i >= 0; i -= 1) if (drop.has(out[i].seq)) out.splice(i, 1)
+      out.forEach((e, n) => { e.seq = n })
+    }
+  }
+
   // 4) 门禁（安全契约：0 错才产出）
   // options.diagnostic：诊断用 —— 门禁不过时不抛，返回错误清单供调用方比对基线，
   // 判断"新增错"还是"基线遗留错"。默认（不传）行为完全不变：0 错才产出。
