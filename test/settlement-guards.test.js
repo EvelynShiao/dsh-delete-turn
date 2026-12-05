@@ -126,3 +126,35 @@ test('prompt-crossing steering stays while the reply body leaves', () => {
   assert.ok(!result.removeSeqs.includes(3))
   assert.ok(!result.removeSeqs.includes(7))
 })
+
+test('a job that settles AFTER its tool result still leaves with the reply', () => {
+  // The host reports some settlements only after the result already landed:
+  // call -> registered -> result -> settled. That order is legal, and the
+  // excision still has to take all four rows with the reply.
+  const events = fixture()
+  const data = { jobId: 'bash-late', owner: 'session-fixture', kind: 'bash', label: 'fixture', startedAt: 1, toolCall: { callId: 'a', rootCallId: 'a' } }
+  const settled = { ...data, finishedAt: 2, status: 'completed', cause: 'producer', producerReported: true }
+  events.splice(events.findIndex((e) => e.type === 'tool/call') + 1, 0, mark('job/registered', data))
+  events.splice(events.findIndex((e) => e.type === 'tool/result') + 1, 0, mark('job/settled', settled))
+  const placed = dense(events)
+  const callSeq = placed.findIndex((e) => e.type === 'tool/call')
+  const regSeq = placed.findIndex((e) => e.type === 'job/registered')
+  const resultSeq = placed.findIndex((e) => e.type === 'tool/result')
+  const settledSeq = placed.findIndex((e) => e.type === 'job/settled')
+  assert.ok(callSeq < regSeq && regSeq < settledSeq && resultSeq < settledSeq)
+  const result = planDurableSelection(placed, foldSurface(placed).nodes, { mode: 'reply', messageId: 'answer' })
+  assert.equal(result.ok, true, JSON.stringify(result.blockers))
+  for (const seq of [callSeq, regSeq, resultSeq, settledSeq]) {
+    assert.ok(result.removeSeqs.includes(seq), `seq ${seq} (${placed[seq].type}) must leave with the reply`)
+  }
+})
+
+test('a job that settles between call and result is still accepted', () => {
+  // The other legal order on the same rows must not regress.
+  const events = fixture()
+  const data = { jobId: 'bash-early', owner: 'session-fixture', kind: 'bash', label: 'fixture', startedAt: 1, toolCall: { callId: 'a', rootCallId: 'a' } }
+  const settled = { ...data, finishedAt: 2, status: 'completed', cause: 'producer', producerReported: true }
+  events.splice(events.findIndex((e) => e.type === 'tool/call') + 1, 0, mark('job/registered', data), mark('job/settled', settled))
+  const result = settle(events, 'reply', 'answer')
+  assert.equal(result.ok, true, JSON.stringify(result.blockers))
+})

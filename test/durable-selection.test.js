@@ -128,3 +128,15 @@ test('conflicting selectors, sparse snapshots, invalid folds, and unclosed turns
   blocked(planDurableSelection(rows, foldSurface(rows).nodes.slice(0, -1), { mode: 'message', seq: 8 }), 'invalid-surface')
   blocked(plan(rows.slice(0, -1), { mode: 'message', seq: 8 }), 'unsettled-or-invalid-brackets')
 })
+
+test('a turn already covered by a compaction summary is refused with the real cause', () => {
+  // The summary body quotes the removed content and its carrier owns the rows,
+  // so "delete just this turn" cannot erase it. Name that cause instead of the
+  // settlement symptoms the shadow produces.
+  const rows = fixture()
+  rows.push({ ...row('user/message', { id: 'compact-1', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'summary' }] },
+    { op: 'replace', startSeq: 11, endSeq: 17 }), seq: rows.length, time: rows.length })
+  blocked(plan(rows, { mode: 'turn', turn: 2 }), 'compaction-shadow-rewrite-required')
+  // A turn outside that window is untouched by the carrier.
+  assert.equal(plan(rows, { mode: 'turn', turn: 3 }).ok, true, JSON.stringify(plan(rows, { mode: 'turn', turn: 3 }).blockers))
+})

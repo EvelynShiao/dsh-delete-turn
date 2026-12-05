@@ -56,6 +56,9 @@ function selectSettlementJobs(events, scope, inside, toolIds, block) {
     const callId = d.toolCall?.callId
     const calls = callRows.get(callId) ?? []
     const results = resultRows.get(callId) ?? []
+    // A job whose tool call/result is not in this log at all (voided by an older
+    // excision) is metadata; keep it instead of blocking the whole selection.
+    if (calls.length === 0 && results.length === 0) continue
     const [call] = calls
     const [result] = results
     if (!/^[\w-]+$/.test(id) || rows.length !== 2 || opened.type !== 'job/registered' || ended.type !== 'job/settled' ||
@@ -66,7 +69,7 @@ function selectSettlementJobs(events, scope, inside, toolIds, block) {
         !TERMINAL_JOB_STATUS.has(t.status) || !TERMINAL_JOB_CAUSE.has(t.cause) || t.producerReported !== true ||
         calls.length !== 1 || results.length !== 1 || !scope.has(call.seq) || !scope.has(result.seq) ||
         call.data.turn !== result.data?.turn || call.data.step !== result.data?.step ||
-        !(call.seq < opened.seq && ended.seq < result.seq) || rows.some(e => !inside(e.seq) ||
+        !(call.seq < opened.seq && opened.seq < ended.seq && call.seq < result.seq) || rows.some(e => !inside(e.seq) ||
           e.surfaceOp !== undefined || e.sourceEventSeqs !== undefined || e.data.sourceEventSeqs !== undefined || e.data.sourceEventSeq !== undefined)) {
       for (const e of rows) block('unproven-settlement-event', { seq: e.seq, type: e.type })
       continue
@@ -93,7 +96,7 @@ const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
 // the "上下文注入" bar of the turn and carry no cross-turn references, so a
 // reply/step/turn excision takes them with the selected scope instead of
 // leaving an orphaned bar. Human prompts are never in this set.
-const INJECT_SOURCE_KINDS = new Set(['dsh-session-kit-memory-context', 'dsh-session-kit-memory-eject', 'plugin:dsh-session-kit-memory-context', 'plugin:dsh-session-kit-memory-eject'])
+const INJECT_SOURCE_KINDS = new Set(['dsh-session-kit-memory-context', 'dsh-session-kit-memory-eject', 'plugin:dsh-session-kit-memory-context', 'plugin:dsh-session-kit-memory-eject', 'tool-jobs', 'plugin:tool-jobs'])
 const isInjectRow = (e) => e.type === 'user/message' && INJECT_SOURCE_KINDS.has(e.data?.source?.kind)
 // The host's bookkeeping that a turn presented its deliverables. It coordinates
 // with the turn's own tool result and references nothing kept, so it leaves
@@ -235,6 +238,27 @@ function intersects(seqOrRange, selection) {
   return false
 }
 
+// A compaction rewrites the surface window it summarizes: the rows behind that
+// window stay in the log but leave the model context, and the summary body
+// restates their content. Removing a turn that lives inside such a window would
+// have to re-map one carrier window around a hole AND rewrite a summary that
+// already quotes the removed content - the content would still be in context.
+// Both the planner and the excision engine refuse it; naming the real cause is
+// what lets the caller offer the right action (delete from here to the end).
+const COMPACTION_CARRIER_KINDS = new Set(['compact-checkpoint', 'compaction-checkpoint'])
+
+function compactionCarrierFor(events, span) {
+  if (!span) return null
+  for (const e of events) {
+    const op = e.surfaceOp
+    if (!op || typeof op !== 'object') continue
+    if (e.type !== 'user/message' || !COMPACTION_CARRIER_KINDS.has(e.data?.source?.kind)) continue
+    if (!isSeq(op.startSeq) || !isSeq(op.endSeq) || op.endSeq < span.start || op.startSeq > span.end) continue
+    return e
+  }
+  return null
+}
+
 function referencesSelection(e, selection) {
   const d = e.data ?? {}
   // Memory eject rows only restate which recalled snapshot they replace; that
@@ -357,6 +381,16 @@ export function planDurableSelection(events, surfaceNodes, request) {
       continue
     }
     const span = index.turns.get(plan.turn)
+    /* Deleting a turn a compaction has already summarized cannot erase it:
+       the summary body restates that content and its carrier window owns the
+       rows. Say so instead of reporting the settlement symptoms the shadow
+       produces (unproven-settlement-event / carrier-lineage / excise throw). */
+    const compactionCarrier = plan.mode === 'turn' || plan.mode === 'reply' || plan.mode === 'step'
+      ? compactionCarrierFor(events, span) : null
+    if (compactionCarrier !== null) {
+      at('compaction-shadow-rewrite-required', { seq: compactionCarrier.seq })
+      continue
+    }
     const scope = new Set()
     const residues = new Set()
     const surface = new Set()

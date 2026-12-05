@@ -25,6 +25,7 @@ const blockerCodes = new Set([
   'unproven-prefix-context', 'turn-inbox-rewrite-required', 'unsupported-turn-outcome',
   'unproven-step-boundary', 'unproven-settlement-event', 'settlement-source-lineage-rewrite-required',
   'retained-settlement-lineage', 'retained-reference-rewrite-required',
+  'compaction-shadow-rewrite-required',
 ])
 
 const MAX_BLOCKERS = 8
