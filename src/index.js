@@ -41,7 +41,7 @@ import { createPhysicalWriter } from './physical-writer.js'
 /* 规划器拒绝里，这几类都是「它看不到，但磁盘上有」：值得按坐标重试。 */
 function isCoveredTarget(result) {
   const codes = new Set((result?.blockers ?? []).map((b) => b?.code))
-  return codes.has('already-deleted') || codes.has('unproven-turn-boundary') ||
+  return codes.has('already-deleted') || codes.has('not-deletable') || codes.has('unproven-turn-boundary') ||
     codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
     codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
     codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
