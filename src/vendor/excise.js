@@ -12,6 +12,50 @@ import { zstdDecompressSync, zstdCompressSync, constants } from "node:zlib";
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const CHECKSUM = { params: { [constants.ZSTD_c_checksumFlag]: 1 } };
 
+/* ── sourceEventSeqs 的存储形态 ───────────────────────────────────────────────
+ * 宿主把连续 ≥3 的 sourceEventSeqs 压成 [start,end] 区间对写盘（seq-ranges.js
+ * encodeSeqRanges），读盘时再展开（decodeSeqRanges）；内存里永远是展开形态。
+ * 这里只做 JSON.parse，拿到的是压缩形态 → 与 live.log 逐条比对必然不等 →
+ * 活体删除静默回退（2026-12-06 手机端 firstDiff=6900 实证：disk=[[6895,6897]]
+ * vs live=[6895,6896,6897]）。解码必须展开、写盘必须按同一规则压缩。 */
+function expandSeqRangesInPlace(holder) {
+  const value = holder?.sourceEventSeqs;
+  if (!Array.isArray(value) || !value.some((entry) => Array.isArray(entry))) return;
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry === 'number') { out.push(entry); continue; }
+    if (!Array.isArray(entry) || entry.length !== 2) throw new Error('sourceEventSeqs range must be a [start, end] pair');
+    const [start, end] = entry;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('sourceEventSeqs range is invalid');
+    for (let seq = start; seq <= end; seq += 1) out.push(seq);
+  }
+  holder.sourceEventSeqs = out;
+}
+
+function normalizeRowSeqs(row) {
+  expandSeqRangesInPlace(row);
+  if (row && typeof row.data === 'object' && row.data !== null) expandSeqRangesInPlace(row.data);
+  return row;
+}
+
+/** 与宿主 encodeSeqRanges 等价；返回新对象，不改入参。 */
+function compressRowSeqs(row) {
+  const value = row?.sourceEventSeqs;
+  if (!Array.isArray(value) || value.some((entry) => Array.isArray(entry))) return row;
+  const increasing = value.every((seq, index) => index === 0 || seq > value[index - 1]);
+  if (!increasing) return row;
+  const encoded = [];
+  for (let start = 0; start < value.length;) {
+    let end = start;
+    while (end + 1 < value.length && value[end + 1] === value[end] + 1) end += 1;
+    if (end - start >= 2) encoded.push([value[start], value[end]]);
+    else for (let index = start; index <= end; index += 1) encoded.push(value[index]);
+    start = end + 1;
+  }
+  if (encoded.length >= value.length) return row;
+  return { ...row, sourceEventSeqs: encoded };
+}
+
 /** 解码多帧日志 → { headerFrame(原始字节), header(JSON), rows[] } */
 export function decodeSessionBuffer(buf) {
   const idx = [];
@@ -24,7 +68,7 @@ export function decodeSessionBuffer(buf) {
   const rows = [];
   for (let k = 1; k < idx.length - 1; k++) {
     const text = zstdDecompressSync(buf.subarray(idx[k], idx[k + 1])).toString("utf8");
-    for (const line of text.split("\n")) if (line) rows.push(JSON.parse(line));
+    for (const line of text.split("\n")) if (line) rows.push(normalizeRowSeqs(JSON.parse(line)));
   }
   return { headerFrame, header, rows };
 }
@@ -36,7 +80,7 @@ export function decodeSessionBuffer(buf) {
  */
 export function encodeSessionBuffer(headerFrame, rows) {
   if (rows.length === 0) return Buffer.from(headerFrame);
-  const body = rows.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  const body = rows.map((e) => JSON.stringify(compressRowSeqs(e))).join("\n") + "\n";
   return Buffer.concat([headerFrame, zstdCompressSync(Buffer.from(body, "utf8"), CHECKSUM)]);
 }
 
