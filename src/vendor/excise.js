@@ -91,6 +91,22 @@ export function encodeSessionBuffer(headerFrame, rows) {
  */
 export function exciseGate(rows) {
   const errs = [];
+  /* 孤儿 update 门禁（2026-12-06）：带 data.turn 的 update 类事件必须有更早的同号
+     turn/start；否则宿主 deliverables context 重放时抛错把 UI 打死。拒写优于写坏。 */
+  {
+    const starts = new Map()
+    for (const e of rows) if (e?.type === "turn/start" && Number.isSafeInteger(e.data?.turn)) starts.set(e.data.turn, e.seq)
+    const UPD = new Set(["tool/call", "workspace/changes", "deliverables/presented"])
+    for (const e of rows) {
+      const t = e?.data?.turn
+      if (!Number.isSafeInteger(t)) continue
+      const isAppendToolResult = e.type === "tool/result" && (e.surfaceOp == null || e.surfaceOp === "append")
+      if (!UPD.has(e.type) && !isAppendToolResult) continue
+      const start = starts.get(t)
+      if (start === undefined) errs.push(`turn-update-orphan@${e.seq}(${e.type} turn=${t} 无 turn/start)`)
+      else if (e.seq < start) errs.push(`turn-update-orphan@${e.seq}(${e.type} turn=${t} 早于 turn/start@${start})`)
+    }
+  }
   const SURFACE = new Set(["system/message", "developer/message", "user/message", "assistant/message", "tool/result"]);
   const STEP_TYPES = new Set(["system/message", "developer/message", "assistant/attempt"]);
   const MSG_ROLE = { "system/message": "system", "developer/message": "developer", "user/message": "user", "assistant/message": "assistant", "tool/result": "tool" };
@@ -293,6 +309,23 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
   const missing = [...removeTurns].filter((t) => !foundTurns.has(t));
   if (missing.length) throw new Error(`目标轮不存在: ${missing.join(",")}`);
 
+  /* 1.05) 括号外兜底（2026-12-06 交接文档）：宿主把 workspace/changes 写在 turn/end 之后，
+     带 data.turn 却不在括号内 → 只删括号会留下「没有 start 的 update 孤儿」，
+     宿主 deliverables context 按 data.turn 归组要求先 start 后 update，重开同号 turn
+     或 compaction 重放时抛错 → 前端事件流订阅器挂掉 → UI 崩（session-0ed8c0f0 实锤）。
+     对 exact 同样生效，并把兜底 seq 补进 requested。replace 型 tool/result 不在此盲删。 */
+  {
+    const TURN_UPDATE_TYPES = new Set(["tool/call", "workspace/changes", "deliverables/presented"])
+    for (const e of rows) {
+      const t = e?.data?.turn
+      if (t == null || !removeTurns.has(Number(t))) continue
+      const isAppendToolResult = e.type === "tool/result" && (e.surfaceOp == null || e.surfaceOp === "append")
+      if (!TURN_UPDATE_TYPES.has(e.type) && !isAppendToolResult) continue
+      removeSeqs.add(e.seq)
+      if (requested) requested.add(e.seq)
+    }
+  }
+
   if (exact) {
     // For a whole-turn target the exact planner must have selected its entire
     // bracket. Never infer or widen a partial reply/step/message selection here.
@@ -388,6 +421,23 @@ export function exciseSessionBuffer(buf, turnsToRemove, options = {}) {
       for (let s = op.startSeq; s <= op.endSeq; s += 1) { if (surv(s) && s !== headSeq) { if (lo < 0) lo = s; hi = s } }
       if (lo >= 0 && hi >= lo) e.surfaceOp = { ...op, startSeq: lo, endSeq: hi }
       else removeSeqs.add(e.seq)
+    }
+  }
+
+  /* 括号外的孤儿：写在 turn/end 之后却仍带 data.turn 的事件（workspace/changes、
+     deliverables 等）必须随该轮一起删。宿主按 data.turn 归组，先 update 后 start
+     会直接炸 UI（deliverablesDefinition 顺序违规）——这是删 turn 的历史漏删点。 */
+  {
+    const wholeTurns = new Set()
+    for (const s of removeSeqs) {
+      const e = rows[s]
+      if (e?.type === 'turn/start' && Number.isSafeInteger(e.data?.turn)) wholeTurns.add(e.data.turn)
+    }
+    if (wholeTurns.size > 0) {
+      for (const e of rows) {
+        if (removeSeqs.has(e.seq)) continue
+        if (Number.isSafeInteger(e.data?.turn) && wholeTurns.has(e.data.turn)) removeSeqs.add(e.seq)
+      }
     }
   }
 
