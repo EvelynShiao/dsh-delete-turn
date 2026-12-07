@@ -525,6 +525,16 @@ async function commitInPlace(ctx, params) {
        fails with "session event seq N is not contiguous". */
     try { live.surfaceManager.log = live.log } catch { /* the self-check below covers it */ }
     live.firstLiveSeq = rebuilt.firstLiveSeq
+    /* requestHeader()/requestContext() fold incrementally by log position. Replacing
+       the log with a shorter one leaves headerFoldSeq beyond the new length, so the
+       session keeps comparing against the pre-excision header: a matching provider
+       silently skips the new request/header (dangling retries -> host refuses the
+       log), a differing one logs a redundant change header on every request.
+       2026-12-07 reproduced on the shipped Session class; clear both folds here. */
+    live.headerFold = undefined
+    live.headerFoldSeq = 0
+    live.contextFold = undefined
+    live.contextFoldSeq = 0
     /* A suffix truncation can consume the inherited marker entirely: the log
        becomes self-contained, so the instance's own-event cut must move to 0 or
        the next append is refused as "not own seq". The field is a plain

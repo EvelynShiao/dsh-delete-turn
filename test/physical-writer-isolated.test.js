@@ -79,6 +79,13 @@ function harness(home, routes = new Map()) {
     surface: { nodes: foldSurface(liveLog).nodes, contentGeneration: 0 },
     surfaceManager: { log: liveLog },
     firstLiveSeq: 0,
+    // Position-indexed folds as they stand on a shipped Session right before an
+    // in-place excision: pointing past the shortened log makes requestHeader()
+    // return the pre-excision header forever (2026-12-07).
+    headerFold: { config: { provider: 'p', model: 'm' } },
+    headerFoldSeq: liveLog.length,
+    contextFold: { provider: 'p', model: 'm' },
+    contextFoldSeq: liveLog.length,
   }
   const handle = { state: { cursor: liveLog.length, inheritedEventCount: 0 }, observedLength: liveLog.length }
   const agent = {
@@ -180,6 +187,14 @@ test('local physical writer erases one message with no session-kit service regis
   assert.equal(handle.state.cursor, after.rows.length)
   assert.equal(handle.observedLength, after.rows.length)
   assert.equal(live.surfaceManager.log, live.log)
+
+  // 4.5) The swap must invalidate the position-indexed header/context folds; a
+  // stale fold skips the next request/header when its provider matches the
+  // pre-excision header, leaving llm/retry records dangling (2026-12-07).
+  assert.equal(live.headerFold, undefined)
+  assert.equal(live.headerFoldSeq, 0)
+  assert.equal(live.contextFold, undefined)
+  assert.equal(live.contextFoldSeq, 0)
 
   // 5) Projection cache dropped; no plaintext backup left behind.
   assert.ok(!readdirSync(cacheDir).includes(`${id}.json`))
