@@ -443,9 +443,17 @@ window.__ModuleLoader__.load({
       const prior = eventSource?.getSnapshot()?.revision
       // The client projection store only accepts increasing seqs. Excision shortens
       // the log, so the stored seq stays above every later asOfSeq and freezes the
-      // session's projections (model selector included). Clear before the reopen so
-      // the fresh replace page can seed every face (2026-12-08).
-      try { session.projections?.clear?.() } catch { /* projection face unavailable */ }
+      // session's projections (model selector included). Clear and immediately
+      // re-read them; only do this when a reseed path exists (2026-12-08).
+      try {
+        if (typeof clientSessions?.refreshProjections === 'function') {
+          try { session.projections?.clear?.() } catch { /* projection face unavailable */ }
+          try { clientSessions.projectionLoads?.delete?.(sessionId) } catch { /* private face missing */ }
+          try { clientSessions.projectionInflight?.delete?.(sessionId) } catch { /* private face missing */ }
+          const refreshed = clientSessions.refreshProjections(sessionId)
+          if (refreshed && typeof refreshed.catch === 'function') refreshed.catch(() => { /* next open re-reads */ })
+        }
+      } catch { /* projection refresh failure must not block the history reopen */ }
       if (session.getSnapshot?.().openState === 'cold' && typeof session.open === 'function') await session.open()
       else if (typeof session.resync === 'function') await session.resync()
       else throw new Error('Client history reset unavailable')
