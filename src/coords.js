@@ -81,15 +81,44 @@ export function coordsOf(rows, request) {
     const seq = Number(request?.seq)
     if (!Number.isSafeInteger(seq) || seq < 0 || seq >= rows.length) return { ok: false, reason: 'no-targets' }
     const row = rows[seq]
-    const turn = Number.isSafeInteger(request?.turn) ? Number(request.turn) : turnOfSeq(seq)
-    const step = Number.isSafeInteger(row?.data?.step) ? row.data.step : Number(request?.step)
-    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) return { ok: false, reason: 'no-targets' }
-    // 该 step 的括号 + 括号之间的全部行
+    let turn = Number.isSafeInteger(request?.turn) ? Number(request.turn) : turnOfSeq(seq)
+    let step = Number.isSafeInteger(row?.data?.step) ? row.data.step : Number(request?.step)
+    /* 目标行不一定自带 step 字段：客户端给的可能是该步的「最终节点」seq——一个空步
+       的最终节点就是 turn/end 或 step/end，这时按括号反查它落在哪一步里。 */
+    if (!Number.isSafeInteger(step)) {
+      let openStep = -1
+      for (const e of rows) {
+        if (e.seq > seq) break
+        if (!Number.isSafeInteger(e.data?.turn) || e.data.turn !== turn) continue
+        if (e.type === 'step/start') openStep = e.data.step
+        if (e.type === 'step/end' && e.data.step === openStep) openStep = -1
+      }
+      // 注意：哨兵用的是 -1，而 -1 本身是 safe integer，必须显式判断 > 0。
+      if (openStep > 0) step = openStep
+      else {
+        // 落在两括号之间（turn/end、turn/start）：取该轮最后一次出现的步。
+        let last = -1
+        for (const e of rows) {
+          if (!Number.isSafeInteger(e.data?.turn) || e.data.turn !== turn) continue
+          if (Number.isSafeInteger(e.data?.step) && e.data.step > 0) last = e.data.step
+        }
+        if (last > 0) step = last
+      }
+    }
+    if (!Number.isSafeInteger(turn) || !(step > 0)) return { ok: false, reason: 'no-targets' }
+    // 该 step 的括号 + 括号之间的全部行。step 已经按坐标解析出来了，
+    // 这里按 (turn, step) 精确定位括号，不再用 seq 大小反推（空步的最终节点可能落在括号之外）。
     let start = -1
     let end = -1
     for (const e of rows) {
-      if (e.type === 'step/start' && e.data?.turn === turn && e.data?.step === step && e.seq <= seq) start = e.seq
-      if (e.type === 'step/end' && e.data?.turn === turn && e.data?.step === step && e.seq >= seq) { end = e.seq; break }
+      if (e.data?.turn !== turn || e.data?.step !== step) continue
+      if (e.type === 'step/start' && start < 0) start = e.seq
+      if (e.type === 'step/end' && end < 0) end = e.seq
+    }
+    // 没有 step/end（被抓取时还没结束）：范围到该轮结束或文件末尾。
+    if (start >= 0 && end < 0) {
+      const turnEnd = rows.find((e) => e.type === 'turn/end' && e.data?.turn === turn)
+      end = turnEnd !== undefined && turnEnd.seq >= start ? turnEnd.seq - 1 : rows.length - 1
     }
     if (start < 0 || end < start) return { ok: false, reason: 'unproven-step-boundary' }
     for (let s = start; s <= end; s += 1) {

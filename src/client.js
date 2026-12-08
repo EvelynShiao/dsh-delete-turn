@@ -441,6 +441,11 @@ window.__ModuleLoader__.load({
       if (!binding) return // A detached view opens fresh on its next mount.
       const { session, eventSource } = binding
       const prior = eventSource?.getSnapshot()?.revision
+      // The client projection store only accepts increasing seqs. Excision shortens
+      // the log, so the stored seq stays above every later asOfSeq and freezes the
+      // session's projections (model selector included). Clear before the reopen so
+      // the fresh replace page can seed every face (2026-12-08).
+      try { session.projections?.clear?.() } catch { /* projection face unavailable */ }
       if (session.getSnapshot?.().openState === 'cold' && typeof session.open === 'function') await session.open()
       else if (typeof session.resync === 'function') await session.resync()
       else throw new Error('Client history reset unavailable')
@@ -699,6 +704,18 @@ window.__ModuleLoader__.load({
         return { failure }
       }
 
+      // 强制刷新一次 state，返回新的 revision（拿不到就返回 undefined）。
+      async refreshRevision() {
+        this.inflight = null
+        this.historyEpoch += 1
+        try {
+          await this.load(true)
+        } catch {
+          return undefined
+        }
+        return typeof this.view.physicalRevision === 'string' ? this.view.physicalRevision : undefined
+      }
+
       staleSelection() {
         // A stale confirmation must never inherit the next revision. Invalidate
         // older GETs and drop batch marks so the user can select again.
@@ -711,7 +728,17 @@ window.__ModuleLoader__.load({
 
       async physicalDelete(body) {
         if (this.view.requiresReload) return { failure: this.view.failure }
-        if (typeof body.revision !== 'string' || body.revision !== this.view.physicalRevision) return this.staleSelection()
+        if (typeof body.revision !== 'string' || body.revision !== this.view.physicalRevision) {
+          /* 连续删除时，上一次删除刚刚改完日志、本地状态还没刷回来，此时弹出来的确认框
+             拿不到 revision。这一段窗口里允许「先刷新、再带着新 revision 重试一次」；
+             一旦刷新完成（refreshPending=false），再拿旧 revision 来就属于记录真的变了，
+             仍按契约拒绝——绝不能借用后来的 revision 去删一个没核对过的目标。 */
+          if (body.__retried !== true && typeof body.revision !== 'string' && this.refreshPending === true) {
+            const fresh = await this.refreshRevision()
+            if (typeof fresh === 'string') return this.physicalDelete({ ...body, revision: fresh, __retried: true })
+          }
+          return this.staleSelection()
+        }
         this.publish({ pending: true, failure: null, blockers: [], moreBlockers: false })
         // `suffix` is the only mode that never addresses events: it names the
         // turn whose start is the cut point, and the host truncates from there.
@@ -743,7 +770,15 @@ window.__ModuleLoader__.load({
           return this.reloadFailure('view-reload-failed')
         }
         this.publish({ pending: true })
-        await this.load(true)
+        // 旧的在飞 GET 会因为 epoch 变化被丢弃，这里先清掉它，确保拿到删除后的新 revision。
+        this.inflight = null
+        this.historyEpoch += 1
+        this.refreshPending = true
+        try {
+          await this.load(true)
+        } finally {
+          this.refreshPending = false
+        }
         this.publish({ pending: false })
         return { failure: null }
       }
