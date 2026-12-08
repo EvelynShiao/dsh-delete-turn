@@ -42,6 +42,7 @@ import { createPhysicalWriter } from './physical-writer.js'
 function isCoveredTarget(result) {
   const codes = new Set((result?.blockers ?? []).map((b) => b?.code))
   return codes.has('already-deleted') || codes.has('not-deletable') || codes.has('unproven-turn-boundary') ||
+    codes.has('unproven-step-boundary') || codes.has('unproven-turn-control-event') || codes.has('unproven-prefix-context') ||
     codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
     codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
     codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
