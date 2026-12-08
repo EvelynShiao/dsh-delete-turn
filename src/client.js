@@ -446,10 +446,14 @@ window.__ModuleLoader__.load({
       // session's projections (model selector included). Clear and immediately
       // re-read them; only do this when a reseed path exists (2026-12-08).
       try {
-        if (typeof clientSessions?.refreshProjections === 'function') {
+        // The projection load state lives on ClientSessions.manager; refreshProjections
+        // itself is forwarded by ClientSessions. Both must be reached.
+        const projectionManager = clientSessions?.manager ?? clientSessions
+        const projectionLoads = projectionManager?.projectionLoads
+        if (typeof clientSessions?.refreshProjections === 'function' && projectionLoads && typeof projectionLoads.delete === 'function') {
           try { session.projections?.clear?.() } catch { /* projection face unavailable */ }
-          try { clientSessions.projectionLoads?.delete?.(sessionId) } catch { /* private face missing */ }
-          try { clientSessions.projectionInflight?.delete?.(sessionId) } catch { /* private face missing */ }
+          try { projectionLoads.delete(sessionId) } catch { /* private face missing */ }
+          try { projectionManager?.projectionInflight?.delete?.(sessionId) } catch { /* private face missing */ }
           const refreshed = clientSessions.refreshProjections(sessionId)
           if (refreshed && typeof refreshed.catch === 'function') refreshed.catch(() => { /* next open re-reads */ })
         }
