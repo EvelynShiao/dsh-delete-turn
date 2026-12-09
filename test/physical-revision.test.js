@@ -192,6 +192,39 @@ test('a delayed desktop button never attaches its old row to a newer revision', 
   assert.equal(posts, 0)
 })
 
+test('a first click before any snapshot refreshes once and then deletes against the rendered revision', async () => {
+  const requests = []
+  const controller = clientController(async (_url, options) => {
+    requests.push(options)
+    return options.method
+      ? response({ ok: true, physical: { ok: true } })
+      : response({ ok: true, physicalRevision: 'loaded', surface: [3] })
+  })
+  // 状态还没加载完，行按钮上带的是 undefined。
+  await controller.trigger(target, undefined)
+  const [url, post] = requests.find((options) => options.method === 'POST')
+    ? [requests[0], requests.find((options) => options.method === 'POST')]
+    : [undefined, undefined]
+  assert.ok(url !== undefined)
+  assert.deepEqual(JSON.parse(post.body), { ...target, revision: 'loaded', sessionId: id })
+  assert.equal(controller.view.failure, null)
+})
+
+test('a later empty-revision click cannot pass off an old row against a changed record', async () => {
+  let posts = 0
+  let revision = 'first'
+  const controller = clientController(async (_url, options) => {
+    if (options.method) ++posts
+    return response({ ok: true, physicalRevision: revision, surface: [3] })
+  })
+  await controller.load()
+  // 行是旧快照渲染的，但按钮捕获不到 revision（延迟点击 / 重新挂载后的旧 DOM）。
+  revision = 'second'
+  await controller.trigger(target, undefined)
+  assert.equal(controller.view.failure, 'stale')
+  assert.equal(posts, 0)
+})
+
 test('committed deletion followed by failed view refresh cannot be confirmed again', async () => {
   let posts = 0
   const controller = clientController(async (_url, options) => {

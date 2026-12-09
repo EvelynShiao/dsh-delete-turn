@@ -474,6 +474,11 @@ window.__ModuleLoader__.load({
         this.listeners = new Set()
         this.inflight = null
         this.historyEpoch = 0
+        // 最近一次渲染出去的 revision；只在「空 revision 点击」时用来判断
+        // 是不是点击之前就已经有一份旧快照在屏幕上。
+        this.renderedRevision = undefined
+        // 正在为「没有 revision 的点击」补快照；期间重复点击直接吞掉。
+        this.reviving = false
         this.animateOnce = false
         this.view = Object.freeze({
           hidden: new Map(),
@@ -583,6 +588,9 @@ window.__ModuleLoader__.load({
               }
             }
             const surfaceThrough = typeof data.lastSeq === 'number' ? data.lastSeq : -1
+            // 这份 revision 会被渲染到行按钮上；记住它，供「空 revision 点击」判定
+            // 是不是「点击之前就已经渲染过一份旧快照」。
+            if (typeof data.physicalRevision === 'string') this.renderedRevision = data.physicalRevision
             this.publish({ physicalRevision: data.physicalRevision, hidden, hiddenVia, surface, turnSeqs, replyTurns, edits, markerTurns, ids, busy: data.busy === true, surfaceReady: true, surfaceThrough, loaded: true, loadError: false })
           })
           .catch(() => {
@@ -827,7 +835,32 @@ window.__ModuleLoader__.load({
       // dialog carrying its error so the user can retry or cancel.
       async trigger(target, revision) {
         if (target === null || target === undefined || this.view.pending) return
-        if (getPrefs().ask) {
+        const asked = getPrefs().ask
+        // 第一次点击落在 state 还没回来时，按钮上带的是 undefined。此时不能把空
+        // revision 带进确认框（确认时必然 stale），先补齐快照，用「这次点击之前
+        // 已经渲染出来的那个 revision」重新核对：
+        //  · 已有别的 revision 渲染过 → 点击所属的记录确实变了，仍按契约拒绝；
+        //  · 一直没渲染过 → 把刷新到的 revision 作为这次的核对基准。
+        // 快照拿不到就保持原样（fail-closed，不借用任何后来的 revision）。
+        if (typeof revision !== 'string') {
+          if (this.reviving !== true) {
+            this.reviving = true
+            try {
+              const known = this.renderedRevision
+              const fresh = await this.refreshRevision()
+              if (typeof fresh === 'string') {
+                if (typeof known === 'string' && known !== fresh) return this.staleSelection()
+                revision = fresh
+              }
+            } finally {
+              this.reviving = false
+            }
+          } else {
+            // 补齐中又点了一次：交给第一次那趟处理，别叠出第二个对话框。
+            return
+          }
+        }
+        if (asked) {
           this.open(target, revision)
           return
         }
