@@ -39,10 +39,21 @@ import { physicalFailure } from './physical-failure.js'
 import { createPhysicalWriter } from './physical-writer.js'
 
 /* 规划器拒绝里，这几类都是「它看不到，但磁盘上有」：值得按坐标重试。 */
+/* 拒绝取证：写进切除日志，下次用户报错能直接看到走了哪条路、卡在哪个码。 */
+function logReject(sessionId, body, result, fallback) {
+  try {
+    const codes = (result?.blockers ?? []).map((b) => `${b?.code}@${b?.seq ?? '-'}`).join(',')
+    const line = `reject ${sessionId}: mode=${body?.mode} seq=${body?.seq ?? '-'} turn=${body?.turn ?? '-'} reason=${result?.reason ?? '-'} blockers=[${codes}] fallback=${fallback}`
+    const file = join(homeDir(), 'dsh-session-kit-excise.log')
+    appendFileSync(file, `${new Date().toISOString()} ${line}\n`)
+  } catch { /* logging must never break a delete */ }
+}
+
 function isCoveredTarget(result) {
   const codes = new Set((result?.blockers ?? []).map((b) => b?.code))
   return codes.has('already-deleted') || codes.has('not-deletable') || codes.has('unproven-turn-boundary') ||
     codes.has('unproven-step-boundary') || codes.has('unproven-turn-control-event') || codes.has('unproven-prefix-context') ||
+    codes.has('unsupported-turn-outcome') || codes.has('unsupported-inbox-history') ||
     codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
     codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
     codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
@@ -54,7 +65,7 @@ function isCoveredTarget(result) {
 const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
 import { readFileSync } from 'node:fs'
 import { readFile, writeFile, rm, rename } from 'node:fs/promises'
-import { readdirSync, existsSync } from 'node:fs'
+import { readdirSync, existsSync, appendFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
@@ -76,6 +87,7 @@ import {
 
 export const name = PLUGIN_ID
 
+const homeDir = () => process.env.DSH_HOME || join(homedir(), '.dsh')
 const ROUTE_PREFIX = '/dsh-delete-turn'
 // A session id is an OPAQUE string to DSH: the host's own schema is
 // `z.string().min(1)`, and a named session created in the GUI (`bili-whale`,
@@ -1168,7 +1180,9 @@ export function apply(ctx, options = {}) {
             if (physical?.ok !== true) {
               /* 规划器拒绝时按坐标重试一次：它对「被压缩摘要遮住的行」「机器注入行」
                  这类目标过于保守，而这些行磁盘上确实存在。判定权交给切除引擎与宿主校验。 */
-              if (typeof physicalWriter.purge === 'function' && isCoveredTarget(physical)) {
+              const willFallback = typeof physicalWriter.purge === 'function' && isCoveredTarget(physical)
+              logReject(sessionId, body, physical, willFallback)
+              if (willFallback) {
                 const purged = await physicalWriter.purge(sessionId, body)
                 if (purged?.ok === true) {
                   const removed = purged.stats?.removedRows
@@ -1177,6 +1191,7 @@ export function apply(ctx, options = {}) {
                   return
                 }
                 const fallback = physicalFailure(purged)
+                logReject(sessionId, body, purged, 'coords-failed')
                 sendJson(res, 409, { ok: false, code: fallback.code, error: fallback.code, details: fallback.details })
                 return
               }

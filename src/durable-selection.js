@@ -504,10 +504,10 @@ export function planDurableSelection(events, surfaceNodes, request) {
       const step = plan.mode === 'step' ? index.steps.get(`${plan.turn}:${plan.step}`) : null
       const turnRows = events.slice(span.start, span.end + 1)
       const closeReason = events[span.end].data?.reason
-      const TERMINAL = new Set(['completed', 'error', 'aborted', 'interrupted', 'canceled'])
-      if (plan.mode === 'step' && (closeReason?.kind !== 'completed' || Object.keys(closeReason).length !== 1)) {
-        at('unsupported-turn-outcome', { seq: span.end })
-      } else if (plan.mode !== 'step' && !TERMINAL.has(closeReason?.kind)) {
+      /* 宿主自己会写出的结局码都接受：删一步/删一轮跟「这一轮怎么结束的」无关。
+         未知码仍 fail-closed。 */
+      const TERMINAL = new Set(['completed', 'error', 'aborted', 'interrupted', 'canceled', 'cancelled', 'max-tokens', 'forked'])
+      if (!TERMINAL.has(closeReason?.kind)) {
         at('unsupported-turn-outcome', { seq: span.end })
       }
       if (plan.mode === 'step' && (!step || !inSpan(address.seq, step))) {
