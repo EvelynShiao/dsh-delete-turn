@@ -50,17 +50,17 @@ function logReject(sessionId, body, result, fallback) {
 }
 
 function isCoveredTarget(result) {
+  /* 规划器的判定比「磁盘上这一行到底在不在」严格得多：它对被摘要遮住的行、
+     机器注入行、结局码非 completed 的轮、id 重复的行、括号未闭合的日志
+     都会拒绝，而这些目标其实都能按坐标精确删除。
+     所以除「确实算不出坐标」之外一律改走坐标路径——
+     真正的判定权在切除引擎门禁 + 宿主 restore 双校验，算不出坐标时 coords 自己会拒。 */
   const codes = new Set((result?.blockers ?? []).map((b) => b?.code))
-  return codes.has('already-deleted') || codes.has('not-deletable') || codes.has('unproven-turn-boundary') ||
-    codes.has('unproven-step-boundary') || codes.has('unproven-turn-control-event') || codes.has('unproven-prefix-context') ||
-    codes.has('unsupported-turn-outcome') || codes.has('unsupported-inbox-history') ||
-    codes.has('unproven-settlement-event') || codes.has('unproven-turn-event') ||
-    codes.has('carrier-lineage-rewrite-required') || codes.has('retained-reference-rewrite-required') ||
-    codes.has('replacement-lineage-rewrite-required') || codes.has('turn-inbox-rewrite-required') ||
-    codes.has('message-inbox-rewrite-required') || String(result?.reason ?? '').startsWith('excise:') ||
-    String(result?.reason ?? '').startsWith('rebuild:') ||
-    String(result?.reason ?? '').includes('llm/retry')
+  if (codes.size === 0) return String(result?.reason ?? '').startsWith('excise:') || String(result?.reason ?? '').startsWith('rebuild:')
+  const NO_FALLBACK = new Set(['no-targets'])
+  return [...codes].some((code) => !NO_FALLBACK.has(code))
 }
+
 
 const physicalRevision = (events, nodes) => createHash('sha256').update(JSON.stringify([events, nodes])).digest('hex')
 import { readFileSync } from 'node:fs'
