@@ -127,10 +127,10 @@ test('physical HTTP failures expose only bounded diagnostics and preserve commit
 // The classic client bundle has no module export for its internal controller.
 // Evaluate that class alone against an isolated fetch stub; no live routes.
 const client = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
-function clientController(fetch, resyncHostView = async () => {}) {
+function clientController(fetch, resyncHostView = async () => {}, prefs = { ask: false }) {
   const source = client.slice(client.indexOf('class DeletionController'), client.indexOf('// --- row targets'))
   const Controller = runInNewContext(`(${source.trim()})`, {
-    fetch, ROUTE_PREFIX: '/dsh-delete-turn', hiddenViaOf: () => new Map(), resyncHostView, getPrefs: () => ({ ask: false }),
+    fetch, ROUTE_PREFIX: '/dsh-delete-turn', hiddenViaOf: () => new Map(), resyncHostView, getPrefs: () => prefs,
   })
   return new Controller(id)
 }
@@ -223,6 +223,21 @@ test('a later empty-revision click cannot pass off an old row against a changed 
   await controller.trigger(target, undefined)
   assert.equal(controller.view.failure, 'stale')
   assert.equal(posts, 0)
+})
+
+test('with ask on, the confirmation opened by a snapshotless click carries the fresh revision', async () => {
+  const posts = []
+  const controller = clientController(async (_url, options) => {
+    if (options.method) posts.push(JSON.parse(options.body))
+    return options.method
+      ? response({ ok: true, physical: { ok: true } })
+      : response({ ok: true, physicalRevision: 'loaded', surface: [3] })
+  }, async () => {}, { ask: true })
+  await controller.trigger(target, undefined)
+  assert.equal(controller.view.dialog.revision, 'loaded')
+  await controller.confirm()
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].revision, 'loaded')
 })
 
 test('committed deletion followed by failed view refresh cannot be confirmed again', async () => {
