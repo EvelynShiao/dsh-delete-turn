@@ -298,7 +298,10 @@ async function physicallyExciseLive(ctx, sessionId, turns, { signal, strict = fa
   const persistence = ctx.get('sessionPersistence')
   const handle = persistence?.tracker?.writers?.get?.(sessionId)
   const live = sessions?.get?.(sessionId)
-  if (handle === undefined || live === undefined) return { ok: false, reason: 'no-handle' }
+  /* 硬前提只有 live：内存里有一份实例就必须把它一起换掉，否则下次 append 会撞旧 log。
+     写句柄只是「宿主记账写到第几条」的游标 —— 没有句柄说明此刻没人在写这份日志，
+     那就没有游标要修，写盘本身完全安全（有句柄反而必须同步，见 commitInPlace ⑤）。 */
+  if (live === undefined) return { ok: false, reason: 'not-live' }
   const file = locateSessionFileFor(ctx, sessionId)
   if (!file || !existsSync(file)) return { ok: false, reason: 'no-file' }
 
@@ -306,10 +309,10 @@ async function physicallyExciseLive(ctx, sessionId, turns, { signal, strict = fa
   const initialLast = live.log?.at(-1)
   // Old background entries address reused turn numbers. Do not renumber under one.
   if (strict && hasPendingExcision(sessionId)) return { ok: false, reason: 'legacy-excision-pending' }
-  if (idle && (!signal || !Array.isArray(live.log) || !handle.state || hasInboxPending(agent))) {
+  if (idle && (!signal || !Array.isArray(live.log) || (handle !== undefined && !handle.state) || hasInboxPending(agent))) {
     return { ok: false, reason: 'session-not-quiescent' }
   }
-  if (strict && !idle && (!signal || agent.phase?.kind !== 'maintenance' || !Array.isArray(live.log) || !handle.state || hasInboxPending(agent))) {
+  if (strict && !idle && (!signal || agent.phase?.kind !== 'maintenance' || !Array.isArray(live.log) || (handle !== undefined && !handle.state) || hasInboxPending(agent))) {
     return { ok: false, reason: 'session-not-quiescent' }
   }
   /* ① compute the new file first (no write; a failure changes nothing) */
@@ -323,8 +326,8 @@ async function physicallyExciseLive(ctx, sessionId, turns, { signal, strict = fa
     /* An inherited prefix is not refused outright: deleting to the end removes
        the inherited marker with the tail boundary, leaving a self-contained
        log. Only log it here; rebuild and the host gate decide. */
-    if ((strict || idle) && Number(handle.state.inheritedEventCount ?? 0) !== 0) {
-      exciseLog(`suffix ${sessionId}: inherited prefix ${handle.state.inheritedEventCount}; candidate must consume its marker`)
+    if ((strict || idle) && Number(handle?.state?.inheritedEventCount ?? 0) !== 0) {
+      exciseLog(`suffix ${sessionId}: inherited prefix ${handle?.state?.inheritedEventCount}; candidate must consume its marker`)
     }
     if (strict && (rows.length !== initialLength || rows.some((e, i) => JSON.stringify(e) !== JSON.stringify(live.log[i])))) {
       return { ok: false, reason: 'durable-snapshot-mismatch-or-inherited-prefix' }
@@ -338,7 +341,7 @@ async function physicallyExciseLive(ctx, sessionId, turns, { signal, strict = fa
     const present = new Set(rows.filter((e) => e.type === 'turn/start').map((e) => e.data?.turn))
     targets = wanted.filter((t) => present.has(t))
     if (exactSeqs && targets.length !== wanted.length) return { ok: false, reason: 'exact-turns-changed' }
-    if (!targets.length && !exactSeqs) return { ok: true, stats: { removedRows: 0, removedTurns: [], rowsBefore: rows.length, rowsAfter: rows.length }, cursor: handle.state?.cursor ?? null }
+    if (!targets.length && !exactSeqs) return { ok: true, stats: { removedRows: 0, removedTurns: [], rowsBefore: rows.length, rowsAfter: rows.length }, cursor: handle?.state?.cursor ?? null }
     /* Deleting everything (single turn, or turn 1): a full excision takes the
        system head with it and the gate refuses to load. That is not a broken
        file but an empty session — emit a header-only log the host can load. */
@@ -421,7 +424,7 @@ async function physicallyPurgeCoords(ctx, sessionId, request, { signal } = {}) {
   const agent = agents?.get?.(sessionId)
   const live = sessions?.get?.(sessionId)
   const handle = persistence?.tracker?.writers?.get?.(sessionId)
-  if (agent === undefined || live === undefined || handle === undefined) return { ok: false, reason: 'no-handle' }
+  if (agent === undefined || live === undefined) return { ok: false, reason: 'not-live' }
   const file = locateSessionFileFor(ctx, sessionId)
   if (!file || !existsSync(file)) return { ok: false, reason: 'no-file' }
   const initialLength = live.log?.length
@@ -513,7 +516,7 @@ async function commitInPlace(ctx, params) {
 
   /* ④ swap the in-memory instance: replace the log in place (keep the array
      reference others hold) and adopt the new surface */
-  const previous = { logLen: live.log?.length ?? -1, cursor: handle.state?.cursor, inherited: live.inheritedEventCount }
+  const previous = { logLen: live.log?.length ?? -1, cursor: handle?.state?.cursor, inherited: live.inheritedEventCount }
   try {
     if (!Array.isArray(live.log)) throw new Error('session.log is not an array')
     live.log.length = 0
@@ -589,9 +592,9 @@ async function commitInPlace(ctx, params) {
   /* ⑤ move the writer cursor ("written through N"); not doing this breaks the
      next write with a non-contiguous seq. The ledger's inherited cut follows
      the file: it is what the next excision pass reads back. */
-  let cursorApplied = false
+  let cursorApplied = handle === undefined
   try {
-    if (handle.state && typeof handle.state === 'object') {
+    if (handle?.state && typeof handle.state === 'object') {
       handle.state.cursor = stats.rowsAfter
       handle.observedLength = stats.rowsAfter
       if ('inheritedEventCount' in handle.state) handle.state.inheritedEventCount = inheritedEventCount
@@ -750,13 +753,13 @@ async function truncateFromTurnLive(ctx, sessionId, fromTurn, { signal } = {}) {
   const persistence = ctx.get('sessionPersistence')
   const handle = persistence?.tracker?.writers?.get?.(sessionId)
   const live = sessions?.get?.(sessionId)
-  if (handle === undefined || live === undefined) return { ok: false, reason: 'no-handle' }
+  if (live === undefined) return { ok: false, reason: 'not-live' }
   const file = locateSessionFileFor(ctx, sessionId)
   if (!file || !existsSync(file)) return { ok: false, reason: 'no-file' }
 
   const initialLength = live.log?.length
   const initialLast = live.log?.at(-1)
-  if (!signal || agent.phase?.kind !== 'maintenance' || !Array.isArray(live.log) || !handle.state || hasInboxPending(agent)) {
+  if (!signal || agent.phase?.kind !== 'maintenance' || !Array.isArray(live.log) || (handle !== undefined && !handle.state) || hasInboxPending(agent)) {
     return { ok: false, reason: 'session-not-quiescent' }
   }
 
@@ -774,7 +777,7 @@ async function truncateFromTurnLive(ctx, sessionId, fromTurn, { signal } = {}) {
     if (built.ok !== true) return built
     const wasSeeded = decoded.header?.isSeeded === true
     if (built.dropped === 0 && wasSeeded === (built.cut >= 0)) {
-      return { ok: true, stats: { removedRows: 0, rowsBefore: rows.length, rowsAfter: rows.length }, cursor: handle.state?.cursor ?? null }
+      return { ok: true, stats: { removedRows: 0, rowsBefore: rows.length, rowsAfter: rows.length }, cursor: handle?.state?.cursor ?? null }
     }
     /* The inherited cut is a property of the log, not of the session: keeping a
        marker keeps the seed, consuming it makes the log self-contained. The

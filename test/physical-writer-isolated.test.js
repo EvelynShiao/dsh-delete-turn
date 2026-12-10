@@ -232,3 +232,31 @@ test('the delete-physical route uses the local writer by default (no injected se
   assert.ok(!JSON.stringify(after.rows).includes('prompt-2'))
   assert.ok(!JSON.stringify(after.rows).includes('[内容已清除]'))
 }))
+/* 2026-12-10：宿主没有写句柄也必须能真删。
+   硬前提只有 live —— 内存里那份实例我们一起换掉，磁盘和内存就一致；
+   写句柄只是「宿主记账写到第几条」的游标，没有句柄说明此刻没人在写，
+   没有游标要修，写盘本身是安全的。（有句柄反而必须同步，见 commitInPlace ⑤） */
+test('a session without a writer handle can still be excised in place', {
+  skip: !install,
+}, async () => withHome(async (home) => {
+  const profile = harness(home)
+  const { rows, file, live } = profile
+  // 宿主此刻没有挂写句柄：把 tracker 里那条摘掉。
+  profile.services.sessionPersistence.tracker.writers = new Map()
+
+  const writer = createPhysicalWriter(profile.ctx)
+  const plan = (events, nodes) => planDurableSelection(events, nodes, { mode: 'turn', turn: 2 })
+  const result = await writer.exact(id, plan)
+
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.mode, 'in-place')
+  const planned = planDurableSelection(rows, foldSurface(rows).nodes, { mode: 'turn', turn: 2 })
+  const after = decodeSessionBuffer(readFileSync(file))
+  assert.equal(after.rows.length, rows.length - planned.removeSeqs.length)
+  // 内存实例必须跟着换：否则下次 append 会撞旧 log。
+  assert.equal(live.log.length, after.rows.length)
+  assert.ok(live.log.every((row, index) => row.seq === index))
+  assert.equal(live.surfaceManager.log, live.log)
+  assert.ok(!JSON.stringify(after.rows).includes('prompt-2'))
+  assert.ok(!JSON.stringify(after.rows).includes('answer-2'))
+}))
