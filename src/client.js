@@ -772,7 +772,20 @@ window.__ModuleLoader__.load({
               : { ...body, sessionId: this.sessionId }),
           })
           const data = await res.json().catch(() => ({}))
-          if (!res.ok) return this.reportPhysicalFailure(data)
+          if (!res.ok) {
+            /* 宿主此刻没有该会话的写句柄（会话被释放 / 刚做完原地手术 / 只是从侧边栏
+               点开了一个冻结视图）时，重开一次会话就能拿回句柄。这里替用户做掉这一下：
+               让宿主重新打开该会话 → 重新取 revision → 带着新 revision 重试一次。
+               只重试一次，拿不到句柄仍然照旧报错（绝不无限重开）。 */
+            if (data?.code === 'physical-no-handle' && body.__revived !== true) {
+              try { await resyncHostView(this.sessionId) } catch { /* 下面拿不到 revision 就照旧报错 */ }
+              const fresh = await this.refreshRevision()
+              if (typeof fresh === 'string') {
+                return this.physicalDelete({ ...body, revision: fresh, __revived: true })
+              }
+            }
+            return this.reportPhysicalFailure(data)
+          }
           if (data?.ok !== true || data.physical?.ok !== true) return this.reloadFailure('commit-unknown')
         } catch {
           return this.reloadFailure('commit-unknown')

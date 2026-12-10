@@ -240,6 +240,39 @@ test('with ask on, the confirmation opened by a snapshotless click carries the f
   assert.equal(posts[0].revision, 'loaded')
 })
 
+test('a host without a writable handle revives the session once and then deletes', async () => {
+  const posts = []
+  let revived = 0
+  let revision = 'rev-1'
+  const controller = clientController(async (_url, options) => {
+    if (options.method === 'POST') {
+      posts.push(JSON.parse(options.body))
+      return posts.length === 1
+        ? response({ code: 'physical-no-handle', error: 'physical-no-handle' }, false)
+        : response({ ok: true, physical: { ok: true } })
+    }
+    return response({ ok: true, physicalRevision: revision, surface: [3] })
+  }, async () => { revived += 1; revision = 'rev-2' })
+  await controller.load()
+  await controller.trigger(target, controller.view.physicalRevision)
+  assert.ok(revived >= 1, '必须替用户重开一次会话')
+  assert.equal(posts.length, 2, '重开成功后只重试一次')
+  assert.equal(posts[1].revision, 'rev-2', '重试必须带重开后的 revision')
+  assert.equal(controller.view.failure, null)
+})
+
+test('a still handleless host reports the bounded failure instead of looping', async () => {
+  let posts = 0
+  const controller = clientController(async (_url, options) => {
+    if (options.method === 'POST') { posts += 1; return response({ code: 'physical-no-handle', error: 'physical-no-handle' }, false) }
+    return response({ ok: true, physicalRevision: 'rev-1', surface: [3] })
+  }, async () => { throw new Error('host view could not reopen') })
+  await controller.load()
+  await controller.trigger(target, controller.view.physicalRevision)
+  assert.equal(posts, 2, '最多重试一次，绝不循环重开')
+  assert.equal(controller.view.failure, 'physical-no-handle')
+})
+
 test('committed deletion followed by failed view refresh cannot be confirmed again', async () => {
   let posts = 0
   const controller = clientController(async (_url, options) => {
