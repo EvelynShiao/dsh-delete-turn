@@ -296,6 +296,8 @@ window.__ModuleLoader__.load({
       // ever appears where a turn delete is already possible.
       '.dshdt-suffix{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:none;align-items:center;justify-content:center;border:none;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
       '[data-dshdt-suffix="1"] .dshdt-suffix{display:inline-flex}',
+      /* AI 回复的操作条里没有行属性，这颗按钮单独放开可见性（外观与行内那颗一致）。 */
+      '.dshdt-suffix-slot{display:inline-flex!important}',
       '.dshdt-suffix:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-state-error-primary,#d54941)}',
       '.dshdt-suffix:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
       '.dshdt-suffix:disabled{cursor:default;opacity:.4}',
@@ -1744,18 +1746,66 @@ window.__ModuleLoader__.load({
 
     // --- react entries --------------------------------------------------------
 
-    function AssistantAction({ messageId, useDeletion, controller, t }) {
+    function AssistantAction({ messageId, useChat, useDeletion, controller, t }) {
       const view = useDeletion((state) => state)
-      const label = t('action.tooltip.reply')
-      return jsx('button', {
-        type: 'button',
-        className: 'dshdt-action',
-        'aria-label': label,
-        title: label,
-        disabled: view.pending,
-        onClick: () => controller.trigger({ mode: 'reply', messageId }, view.physicalRevision),
-        children: jsx(TrashIcon, {}),
-      })
+      /* 2026-12-11（用户点名）：AI 回复后面本来有**两个**垃圾桶 ——
+         「删除这条回复」和「删除这条回复及之后的所有轮」。这里补回第二个。
+         回复行只有 messageId，轮号从 chat 快照的节点上取（node.data.turn），
+         再用服务端下发的 turnTurns 判定这个轮能不能删。 */
+      const snapshot = typeof useChat === 'function' ? useChat((state) => state) : undefined
+      let turn
+      try {
+        const nodes = snapshot?.nodes
+        if (nodes && typeof nodes.values === 'function') {
+          for (const node of nodes.values()) {
+            const data = node && node.data ? node.data : null
+            if (data === null) continue
+            /* 消息 id 可能落在三处：节点自己的 messageId、最终消息 finalNode.messageId、
+               轮尾 closing.finalNode.messageId —— 三处都认，轮号取该节点的 data.turn。 */
+            const final = data.finalNode
+            const closing = data.closing
+            const ids = [data.messageId, final && final.messageId, closing && closing.finalNode && closing.finalNode.messageId]
+            if (ids.includes(messageId) && Number.isSafeInteger(data.turn)) {
+              turn = data.turn
+              break
+            }
+          }
+        }
+      } catch { /* 快照结构不认识就不出第二个按钮 */ }
+      const turnTurns = view.turnTurns
+      const canSuffix = Number.isSafeInteger(turn) && turnTurns !== undefined && typeof turnTurns.has === 'function' && turnTurns.has(turn)
+      const replyLabel = t('action.tooltip.reply')
+      const suffixLabel = t('action.tooltip.suffix')
+      const buttons = [
+        canSuffix
+          ? jsx('button', {
+              key: 'suffix',
+              type: 'button',
+              /* 与 user 行那颗完全同一套外观：同一个 class、同一个图标。
+                 dshdt-suffix 默认 display:none（靠行属性开启），slot 里没有那行属性，
+                 所以补一个 -slot 变体强制可见。 */
+              /* 与「删除这条回复」同一颗垃圾桶图标（ICON_PATHS / TrashIcon）；
+                 SUFFIX_ICON_MARKUP 是「箭头落基线」，看着像下载，用户点名不要。 */
+              className: 'dshdt-suffix dshdt-suffix-slot dshdt-row-action',
+              'aria-label': suffixLabel,
+              title: suffixLabel,
+              disabled: view.pending,
+              onClick: () => controller.trigger({ mode: 'suffix', turn, label: 'suffix' }, view.physicalRevision),
+              children: jsx(TrashIcon, {}),
+            }, 'suffix')
+          : null,
+        jsx('button', {
+          key: 'reply',
+          type: 'button',
+          className: 'dshdt-action',
+          'aria-label': replyLabel,
+          title: replyLabel,
+          disabled: view.pending,
+          onClick: () => controller.trigger({ mode: 'reply', messageId }, view.physicalRevision),
+          children: jsx(TrashIcon, {}),
+        }, 'reply'),
+      ].filter(Boolean)
+      return jsx(Fragment, { children: buttons })
     }
 
     // The multi-select bar. Fixed placement keeps it out of the slot's layout:
