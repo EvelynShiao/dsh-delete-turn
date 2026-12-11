@@ -35,6 +35,7 @@
 // service is absent.
 import { createHash, randomUUID } from 'node:crypto'
 import { planDurableSelection } from './durable-selection.js'
+import { coordsOf } from './coords.js'
 import { physicalFailure } from './physical-failure.js'
 import { createPhysicalWriter } from './physical-writer.js'
 
@@ -700,7 +701,28 @@ async function stateOf(ctx, sessionId) {
     // Rows that may offer the turn-delete action. The list is produced by the
     // SAME planner check the route uses (see turnableSeqs), so a row never
     // advertises a turn delete the host would refuse.
-    turnSeqs: turnableSeqs(events, surfaceNodes),
+    // 与路由口径对齐：规划器拒时再看坐标兜底能不能删（见 logic.js turnableSeqs）。
+    turnSeqs: turnableSeqs(events, surfaceNodes, (seq) => {
+      try { return coordsOf(events, { mode: 'turn', seq }).ok === true } catch { return false }
+    }),
+    /* 轮号口径（2026-12-11）：AI 回复行只有轮号没有 prompt seq，
+       「删除这一轮 / 及之后」要挂在这些行上，所以额外下发一份「可按轮删」的轮号集合。
+       轮号不由 user/message 自带的 data.turn 决定（它其实没有），而是按事件顺序推：
+       每个 prompt 属于它之前最近的 turn/start。 */
+    turnTurns: (() => {
+      const out = [];
+      const turnAtSeq = new Map();
+      let current = null;
+      for (const event of events) {
+        if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) current = event.data.turn;
+        turnAtSeq.set(event.seq, current);
+      }
+      for (const seq of turnableSeqs(events, surfaceNodes)) {
+        const t = turnAtSeq.get(seq);
+        if (Number.isSafeInteger(t) && !out.includes(t)) out.push(t);
+      }
+      return out;
+    })(),
     // 行 key 里的消息 id → seq：snapshot 缺节点时客户端靠它兜底。
     ids: idSeqMap(events, surfaceNodes),
     // In-place rewrites by other producers (dsh-edit-turn): the transcript row
