@@ -162,26 +162,58 @@ test('server stale makes reselection fetch a new revision without replaying the 
   assert.equal(requests.filter(({ options }) => options.method === 'POST').length, 2)
 })
 
-test('a confirmation without a captured revision never borrows a later one', async () => {
+/* 2026-12-11 契约修订（用户：第一次删除就报「会话记录已变化」）：
+   旧契约「没捕获 revision 就一律拒绝」把第一次点击挡死；新契约 = 刷新一次 +
+   **目标必须仍在新快照里**才允许继续，目标没了仍然拒绝（安全内核不变）。 */
+test('a confirmation without a captured revision refreshes once and deletes while the target survives', async () => {
   let posts = 0
   const controller = clientController(async (_url, options) => {
-    if (options.method === 'POST') ++posts
+    if (options.method === 'POST') { ++posts; return response({ ok: true, physical: { ok: true } }) }
     return response({ ok: true, physicalRevision: 'loaded', surface: [3] })
   })
   controller.open(target)
   await controller.load()
-  assert.equal(controller.view.physicalRevision, 'loaded')
   await controller.confirm()
-  assert.equal(controller.view.failure, 'stale')
+  assert.equal(controller.view.failure, null, '目标仍在 → 刷新后应当允许删除')
+  assert.equal(posts, 1)
+})
+
+test('a confirmation whose target vanished after the refresh is still refused', async () => {
+  let posts = 0
+  const controller = clientController(async (_url, options) => {
+    if (options.method === 'POST') ++posts
+    return response({ ok: true, physicalRevision: 'loaded', surface: [] })
+  })
+  controller.open(target)
+  await controller.load()
+  await controller.confirm()
+  assert.equal(controller.view.failure, 'stale', '目标已消失 → 必须拒绝')
   assert.equal(posts, 0)
 })
 
-test('a delayed desktop button never attaches its old row to a newer revision', async () => {
+
+test('a delayed desktop button refreshes once and deletes while its row survives', async () => {
+  let posts = 0
+  let revision = 'first'
+  const controller = clientController(async (_url, options) => {
+    if (options.method) { ++posts; return response({ ok: true, physical: { ok: true } }) }
+    return response({ ok: true, physicalRevision: revision, surface: [3] })
+  })
+  await controller.load()
+  const renderedRevision = controller.view.physicalRevision
+  revision = 'second'
+  await controller.load(true)
+  await controller.trigger(target, renderedRevision)
+  assert.equal(controller.view.failure, null)
+  assert.equal(posts, 1)
+})
+
+test('a delayed button whose row is gone after the refresh is still refused', async () => {
   let posts = 0
   let revision = 'first'
   const controller = clientController(async (_url, options) => {
     if (options.method) ++posts
-    return response({ ok: true, physicalRevision: revision, surface: [3] })
+    return response({ ok: true, physicalRevision: revision, surface: revision === 'first' ? [3] : [] })
   })
   await controller.load()
   const renderedRevision = controller.view.physicalRevision
@@ -191,6 +223,7 @@ test('a delayed desktop button never attaches its old row to a newer revision', 
   assert.equal(controller.view.failure, 'stale')
   assert.equal(posts, 0)
 })
+
 
 test('a first click before any snapshot refreshes once and then deletes against the rendered revision', async () => {
   const requests = []
