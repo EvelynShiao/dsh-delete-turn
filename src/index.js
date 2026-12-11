@@ -709,6 +709,22 @@ async function stateOf(ctx, sessionId) {
        「删除这一轮 / 及之后」要挂在这些行上，所以额外下发一份「可按轮删」的轮号集合。
        轮号不由 user/message 自带的 data.turn 决定（它其实没有），而是按事件顺序推：
        每个 prompt 属于它之前最近的 turn/start。 */
+    /* 轮号 → 提问 messageId（2026-12-11）：SK 的物理截断路由要求 physicalOnly + 稳定 promptId，
+       客户端从回复行只有轮号，所以服务端把这张表下发。 */
+    turnPrompts: (() => {
+      const out = {};
+      let current = null;
+      for (const event of events) {
+        if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) current = event.data.turn;
+        if (current === null) continue;
+        if (event.type !== 'user/message') continue;
+        if (event.data?.source?.kind !== 'user') continue;
+        /* user/message 的 id 在 data.id 上（不是 data.message.id）——实测 2026-12-11。 */
+        const id = event.data?.id ?? event.data?.message?.id;
+        if (typeof id === 'string' && id.length > 0 && out[current] === undefined) out[current] = id;
+      }
+      return out;
+    })(),
     turnTurns: (() => {
       const out = [];
       const turnAtSeq = new Map();

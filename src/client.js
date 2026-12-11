@@ -32,8 +32,10 @@ window.__ModuleLoader__.load({
 
     const NS = 'dsh-delete-turn'
     const ROUTE_PREFIX = '/dsh-delete-turn'
-    /* SK 的「此轮到后续全删除」路由：suffix 模式的唯一实现。 */
-    const TURNS_DEL_TURN_ROUTE = '/dsh-turns-del/turn'
+    /* SK 的「此轮到后续全删除」**物理**路由：suffix 模式的唯一实现。
+       注意：'/dsh-turns-del/turn' 在 2026-12-04 已被停用（宿主只注册 physical 入口），
+       打旧路径会直接 405 —— 这是「未收到可靠的删除结果」的真因。 */
+    const TURNS_DEL_TURN_ROUTE = '/dsh-turns-del/physical/turn'
     // Minimum gap between automatic snapshot refreshes while a transcript grows.
     const REFRESH_INTERVAL_MS = 3000
 
@@ -774,7 +776,15 @@ window.__ModuleLoader__.load({
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(suffix
-              ? { sessionId: this.sessionId, turn: body.turn }
+              ? {
+                  sessionId: this.sessionId,
+                  turn: body.turn,
+                  physicalOnly: true,
+                  /* SK 的物理截断要求稳定的 promptId：从本地快照的 turnPrompts 取。 */
+                  ...(typeof this.view?.turnPrompts?.[body.turn] === 'string'
+                    ? { promptId: this.view.turnPrompts[body.turn] }
+                    : {}),
+                }
               : { ...body, sessionId: this.sessionId }),
           })
           const data = await res.json().catch(() => ({}))
